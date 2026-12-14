@@ -56,7 +56,8 @@ interface OpenFinding {
  *   anything else               -> nothing published (details refreshed quietly)
  *
  * Except "frozen" resources, whose findings stay exactly as they are:
- *   - resources in a slice the latest scan could not read
+ *   - resources in a slice the latest scan could not read, whose copy is older
+ *     than the loss of access (a newer copy from an event is judged normally)
  *   - resources a detector reports as undetermined (data it needs is missing)
  * so that missing data never opens or resolves anything.
  *
@@ -139,17 +140,18 @@ export class FindingsService {
       for (const arn of result.undetermined) frozen.add(key(detector.kind, arn));
       for (const p of result.problems) {
         const r = model.find(p.arn);
-        if (r && model.isUnreadable(r)) frozen.add(key(detector.kind, p.arn));
+        if (r && model.isStale(r)) frozen.add(key(detector.kind, p.arn));
         detected.set(key(detector.kind, p.arn), { detector, details: p.details });
       }
     }
 
     const { rows: open } = await tx.query<OpenFinding>("SELECT id, kind, resource_arn, details FROM findings WHERE status = 'open'");
-    // An open finding on a resource we can no longer read stays as it is, even if
-    // its stored copy now looks fine: we cannot see whether it really changed.
+    // An open finding on a resource we can no longer read, whose copy predates the
+    // loss of access, stays as it is: we cannot see whether it really changed.
+    // (A copy delivered by an event after that is judged normally.)
     for (const f of open) {
       const r = model.find(f.resource_arn);
-      if (r && model.isUnreadable(r)) frozen.add(key(f.kind, f.resource_arn));
+      if (r && model.isStale(r)) frozen.add(key(f.kind, f.resource_arn));
     }
     const openByKey = new Map(open.map((f) => [key(f.kind, f.resource_arn), f]));
     const now = new Date();

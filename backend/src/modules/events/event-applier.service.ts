@@ -92,9 +92,10 @@ export class EventApplierService {
         return this.finish(event, 'unreadable', `fetch denied: ${err.message}`, false);
       }
       if (!fetched) {
-        // Deleted since. Its deletion event (or the next complete scan) will remove it.
-        await this.db.tx((tx) => this.store.noteEvent(tx, event.arn, at));
-        return this.finish(event, 'not-found', 'resource no longer exists; waiting for its deletion event or the next complete scan', false);
+        // Gone since. Deliberately NOT recorded as "heard about it": a 404 is evidence
+        // the resource no longer exists, so it must not shield it from deletion by the
+        // next complete scan (unlike a 403 above, where we genuinely cannot tell).
+        return this.finish(event, 'not-found', 'resource no longer exists; its deletion event or the next complete scan will remove it', false);
       }
       resource = fetched;
       detail = `fetched version ${fetched.version}`;

@@ -152,9 +152,13 @@ describe.skipIf(!testDbUrl)('webhook intake and event application (real Postgres
     expect((await store.get(pool, bucket.arn))?.version).toBe(1);
   });
 
-  it('fetch 404: not applied, recorded as not-found', async () => {
+  it('fetch 404: not applied, recorded as not-found, and NOT counted as activity (it must not shield the resource from deletion)', async () => {
     const bucket = res('s3:bucket', 'gone', 'global');
-    expect((await deliver(evt('s3.bucket.policy.changed', bucket, 3))).applied[0]?.outcome).toBe('not-found');
+    await deliver(evt('resource.created', bucket, 1, { resource: bucket }));
+    const before = (await store.get(pool, bucket.arn))?.lastEventAt;
+    // the fake holds nothing for it: GET returns 404
+    expect((await deliver(evt('s3.bucket.policy.changed', bucket, 2))).applied[0]?.outcome).toBe('not-found');
+    expect((await store.get(pool, bucket.arn))?.lastEventAt?.getTime()).toBe(before?.getTime());
   });
 
   it('fetch keeps failing: the job throws so the queue retries it; nothing is recorded as processed', async () => {

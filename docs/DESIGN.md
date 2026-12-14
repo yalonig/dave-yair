@@ -96,7 +96,10 @@ every slice succeeded, otherwise `partial`.
 **Duplicates and ordering**: absorbed as above. An event that only says "something changed"
 (`iam.policy.attached`, `s3.bucket.policy.changed`, any type we have never seen) makes the worker
 fetch the resource and apply what it gets through the same version rule. If that fetch is denied,
-the event still counts as "heard about it" (below), so it protects the resource from deletion.
+the event still counts as "heard about it" (below), so it protects the resource from deletion: we
+know the resource exists, we just cannot read it. If the fetch returns *not found*, the event is
+recorded but does **not** count as activity: the resource is gone, so it must not shield the stale
+copy from the next complete scan. Its deletion event (or that scan) removes it.
 
 **Deletions.**
 - A deletion event deletes at its version (or leaves a tombstone for an ARN never seen).
@@ -120,7 +123,10 @@ default timeline leaves. The better rule is in [feedback on the brief](#what-the
 runs every detector over a repeatable-read snapshot, then diffs against open findings: newly
 detected → open + `finding.opened`; open but no longer detected → resolve + `finding.resolved`;
 otherwise nothing is published. Two guards keep missing data from opening or resolving anything:
-findings on resources in a slice the latest scan could not read are frozen, and detectors report
+an open finding is frozen while the data it rests on is **stale**, meaning its resource is in a
+slice we have lost read access to *and* our copy was last written before the first scan that
+failed to read that slice. A resource that an event re-delivered
+in full *after* access was lost is current, so it is judged normally; and detectors report
 `undetermined` when data they need is missing (an instance whose subnet was never readable, a
 role attached to a policy not yet read). Nothing is judged before the first scan finishes.
 
@@ -129,10 +135,16 @@ role attached to a policy not yet read). Nothing is judged before the first scan
 The sim is built to catch name-based or shortcut logic. Each rule below is a detector test.
 
 - **Public bucket**: an `Allow` to `"*"` / `{"AWS":"*"}` that no caller-pinning condition
-  (`aws:SourceIp`, `aws:SourceVpc`, `aws:PrincipalOrgID`, ...) narrows, unless the bucket's
+  narrows, unless the bucket's
   `RestrictPublicBuckets` is on; or an AllUsers/AuthenticatedUsers ACL grant unless
   `IgnorePublicAcls`. A `Deny` to `"*"` (deny-insecure-transport) is not public;
-  `BlockPublicPolicy` alone does not neutralise a policy already in place.
+  `BlockPublicPolicy` alone does not neutralise a policy already in place. A condition narrows the
+  caller only the way S3's "meaning of public" says: a pinning key (`aws:SourceIp`, `aws:SourceVpc`,
+  `aws:PrincipalOrgID`, `aws:SourceAccount`, ...) with a positive operator and **fixed values**: no
+  `*`/`?` wildcard, no `${...}` policy variable, and for `aws:SourceIp` no range wider than /8 (IPv4)
+  or /32 (IPv6). So `IpAddress 0.0.0.0/0`, `StringLike vpc-*`, `NotIpAddress`, and `...IfExists`
+  (which passes when the key is absent) all stay public. `s3:DataAccessPointArn` may wildcard the
+  access point name when the account is fixed, as AWS allows.
 - **Admin role**: any attached (AWS or customer) or inline policy allowing `*`/`*:*` on `*`,
   cancelled by an unconditional inline `Deny *` or a non-admin permissions boundary (Deny statements
   inside attached policies are not evaluated yet: see next steps). "What uses it":
@@ -244,7 +256,7 @@ OpenTelemetry tracing.
 
 ## Verification
 
-- **131 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
+- **133 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
   checks) and integration against real Postgres and pg-boss (scans with denied and failing slices,
   every deletion rule, events in random order delivered twice, concurrent writers and evaluators,
   dead-lettering, scheduling when processes start together) and against the real sim.
@@ -266,12 +278,42 @@ OpenTelemetry tracing.
 2. **Start-up deadlock.** Three processes creating queues at once deadlocked in Postgres. Queue setup
    is now serialised by an advisory lock, with a bounded retry for pg-boss's own maintenance.
 3. **A finding in a newly unreadable slice could resolve** because its stored copy looked fixed. Open
-   findings on unreadable resources are now frozen.
+   findings resting on stale copies are now frozen (narrowed after review, item 10).
 4. **Concurrent evaluations conflicted**: under repeatable read, the snapshot was taken by the lock
    query, before the wait. The lock is now taken before the transaction starts.
 5. **S3 buckets** (global, but each reports its region) were invisible to deletion inference.
 6. **BIGINT ids came back as strings** from the driver, which would have broken scan comparisons.
 7. **The findings log lagged** a minute behind a burst; it now consumes in batches (< 1 s).
+
+Found in review, after the first submission-ready commit:
+
+8. **Bucket conditions were judged by key, not value.** `aws:SourceIp: 0.0.0.0/0` counted as
+   restricting, so the bucket read as private; AWS calls it public. Values, operators and CIDR
+   breadth are now checked (rule above; 17 cases in one test, including AWS's own examples).
+9. **A 404 on an event's fetch counted as activity**, which delayed deleting a resource that no longer
+   existed. It no longer does.
+10. **The freeze was too broad**: any resource in an unreadable slice was frozen, even when an event had
+    since delivered its full new data. Only copies older than the loss of access are frozen now.
+
+## How I worked
+
+- **AI-assisted, openly.** I built this with an AI assistant (Claude) as a pair: it drafted code,
+  tests and docs; I chose the approach at each decision point (the ones with options are in
+  [decisions.md](decisions.md)), ran the Docker checks on my machine, and reviewed the results. I
+  expect to be asked to explain any part of it, and the design choices are mine to defend.
+- **Phased**, each phase ending in tests and a run against the sim before the next: compose and
+  queue, inventory client, store and version rules, scans, reconciliation, events, findings, the
+  findings log, then hardening against hostile settings and this note.
+- **History.** The first commit is the whole result of that work; later commits (starting with the
+  review fixes above) show changes as they happen. I did not rewrite history to look incremental.
+- **I read the simulator's source.** `inventory-sim/sim.dat` is the sim's code in encoded form; I
+  decoded and read it, without changing it. That is how I found the undocumented `/v1/catalog`,
+  `/v1/events` and `/admin/*` endpoints, the `ec2:snapshot` type behind `SIM_ENABLE_SNAPSHOTS`, and
+  the moving denied slice. What I did with that: the backend uses `/v1/catalog` only as a filter on
+  types we support (and falls back to our registry if it fails); `/v1/events` is not used; `/admin/*`
+  appears only in tests and the verifier, never in the backend. The detectors follow AWS's documented
+  semantics (sources below), not the sim's scenario list, and were checked under a different seed and
+  hostile settings, where the scenarios differ.
 
 ## What I would build next, with another week
 

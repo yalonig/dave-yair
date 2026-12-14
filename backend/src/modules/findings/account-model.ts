@@ -8,6 +8,8 @@ export interface ModelResource {
   region: string;
   tags: Record<string, string>;
   attributes: Record<string, unknown>;
+  /** When this resource's data last changed in our model (scan or full-resource event). */
+  updatedAt?: Date;
 }
 
 export interface ModelEdge {
@@ -19,6 +21,11 @@ export interface ModelEdge {
 export interface UnreadableSlice {
   type: string;
   region: string; // 'global' for global types
+  /**
+   * When we lost access: the start of the first finished scan that could not
+   * read this slice after the last one that could. Null if no scan ever read it.
+   */
+  since?: Date | null;
 }
 
 /**
@@ -76,10 +83,22 @@ export class AccountModel {
     return edges.filter((e) => e.kind === kind).flatMap((e) => this.byArn.get(e.from) ?? []);
   }
 
-  /** True if the latest scan could not read this resource's slice. */
-  isUnreadable(r: ModelResource): boolean {
+  /**
+   * True if we cannot trust this resource's data to judge it: its slice is
+   * unreadable now AND our copy dates from before we lost access. A copy written
+   * after that (a full-resource event arrived) is the newest truth we have, so it
+   * is judged normally. If no scan ever read the slice, any copy we hold came from
+   * events, and is judged normally too.
+   */
+  isStale(r: ModelResource): boolean {
+    const slice = this.unreadableSlice(r);
+    if (!slice || !slice.since) return false;
+    return !r.updatedAt || r.updatedAt.getTime() <= slice.since.getTime();
+  }
+
+  private unreadableSlice(r: ModelResource): UnreadableSlice | undefined {
     const global = resourceType(r.type)?.scope === 'global';
-    return this.unreadable.some((s) => s.type === r.type && (global || s.region === r.region));
+    return this.unreadable.find((s) => s.type === r.type && (global || s.region === r.region));
   }
 
   get size(): number {
@@ -90,17 +109,29 @@ export class AccountModel {
 /** Loads the model: live resources, their edges, and what the latest finished scan could not read. */
 export async function loadAccountModel(tx: Sql): Promise<AccountModel> {
   const resources = await tx.query<ModelResource>(
-    `SELECT arn, resource_id AS id, resource_type AS type, region, tags, attributes FROM resources WHERE NOT deleted`,
+    `SELECT arn, resource_id AS id, resource_type AS type, region, tags, attributes, updated_at AS "updatedAt" FROM resources WHERE NOT deleted`,
   );
   const edges = await tx.query<ModelEdge>(
     `SELECT e.from_arn AS "from", e.kind, e.target_ref AS target
        FROM relationships e JOIN resources r ON r.arn = e.from_arn AND NOT r.deleted`,
   );
+  // Slices the latest finished scan could not read, each with the moment access was lost.
   const unreadable = await tx.query<UnreadableSlice>(
-    `SELECT p.resource_type AS type, p.region
-       FROM scan_job_parts p
-      WHERE p.status IN ('denied', 'failed')
-        AND p.scan_job_id = (SELECT id FROM scan_jobs WHERE status IN ('complete', 'partial') ORDER BY finished_at DESC LIMIT 1)`,
+    `WITH finished AS (
+       SELECT id, started_at FROM scan_jobs WHERE status IN ('complete', 'partial')
+     ), latest AS (
+       SELECT id FROM finished ORDER BY started_at DESC LIMIT 1
+     ), bad AS (
+       SELECT p.resource_type, p.region FROM scan_job_parts p
+        WHERE p.scan_job_id = (SELECT id FROM latest) AND p.status IN ('denied', 'failed')
+     )
+     SELECT b.resource_type AS type, b.region,
+            (SELECT min(f.started_at) FROM finished f
+              WHERE f.started_at > (SELECT max(s.started_at) FROM finished s
+                                      JOIN scan_job_parts ok ON ok.scan_job_id = s.id
+                                     WHERE ok.resource_type = b.resource_type AND ok.region = b.region
+                                       AND ok.status = 'succeeded')) AS since
+       FROM bad b`,
   );
   return new AccountModel(resources.rows, edges.rows, unreadable.rows);
 }

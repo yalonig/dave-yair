@@ -49,6 +49,35 @@ describe('public S3 bucket', () => {
     expect(flagged(publicS3Bucket, ip, org, tls)).toEqual([tls.arn]);
   });
 
+  it('REVIEW: a condition restricts only with FIXED values of a trusted key, as S3 defines "public"', () => {
+    const cond = (name: string, Condition: object) => bucket(name, { Policy: policy({ ...allowAll, Condition }) });
+    const cases: [string, object, boolean][] = [
+      // [name, condition, public?]
+      ['ip-any', { IpAddress: { 'aws:SourceIp': '0.0.0.0/0' } }, true],
+      ['ip-half', { IpAddress: { 'aws:SourceIp': '0.0.0.0/1' } }, true],
+      ['ip-slash7', { IpAddress: { 'aws:SourceIp': '10.0.0.0/7' } }, true],
+      ['ip-slash8', { IpAddress: { 'aws:SourceIp': '10.0.0.0/8' } }, false],
+      ['ip-one', { IpAddress: { 'aws:SourceIp': '203.0.113.7' } }, false],
+      ['ip-mixed', { IpAddress: { 'aws:SourceIp': ['203.0.113.0/24', '0.0.0.0/0'] } }, true], // one broad value opens it
+      ['ip6-any', { IpAddress: { 'aws:SourceIp': '::/0' } }, true],
+      ['ip6-32', { IpAddress: { 'aws:SourceIp': '2001:db8::/32' } }, false],
+      ['not-ip', { NotIpAddress: { 'aws:SourceIp': '203.0.113.0/24' } }, true], // everyone else
+      ['vpc-wild', { StringLike: { 'aws:SourceVpc': 'vpc-*' } }, true], // AWS's own example
+      ['vpc-fixed', { StringEquals: { 'aws:SourceVpc': 'vpc-91237329' } }, false],
+      ['vpc-ifexists', { StringEqualsIfExists: { 'aws:SourceVpc': 'vpc-91237329' } }, true], // absent key passes
+      ['org-not', { StringNotEquals: { 'aws:PrincipalOrgID': 'o-123' } }, true],
+      ['org-var', { StringEquals: { 'aws:PrincipalOrgID': '${aws:PrincipalTag/org}' } }, true],
+      ['org-any', { 'ForAnyValue:StringEquals': { 'aws:PrincipalOrgPaths': 'o-1/r-1/ou-1/' } }, false],
+      ['ap-name-wild', { StringLike: { 's3:DataAccessPointArn': 'arn:aws:s3:us-west-2:123456789012:accesspoint/*' } }, false],
+      ['ap-acct-wild', { StringLike: { 's3:DataAccessPointArn': 'arn:aws:s3:us-west-2:*:accesspoint/*' } }, true],
+    ];
+    const buckets = cases.map(([name, c]) => cond(name, c));
+    const flaggedArns = new Set(flagged(publicS3Bucket, ...buckets));
+    for (const [i, [name, , isPublic]] of cases.entries()) {
+      expect(flaggedArns.has(buckets[i].arn), name).toBe(isPublic);
+    }
+  });
+
   it('an ACL grant to AllUsers is public unless IgnorePublicAcls', () => {
     const grant = { Grantee: { Type: 'Group', URI: 'http://acs.amazonaws.com/groups/global/AllUsers' }, Permission: 'READ' };
     const open = bucket('acl', { Grants: [grant] });

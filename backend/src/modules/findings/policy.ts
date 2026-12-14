@@ -53,9 +53,19 @@ export function principalIsEveryone(principal: unknown): boolean {
 }
 
 /**
- * Condition keys that pin a statement to known networks, accounts or
- * organisations. AWS does not consider a statement public when one of these
- * constrains it (aws:SecureTransport, by contrast, restricts nobody).
+ * Whether a condition limits a statement to callers you can trust, as S3 defines
+ * it for "public": S3 starts from "public" and only calls a statement non-public
+ * when it grants access to FIXED values (no wildcard, no policy variable) of one
+ * of these keys. aws:SourceIp counts only for ranges no broader than /8 (IPv4) or
+ * /32 (IPv6) (RFC 1918 private ranges are /8 or narrower, so they qualify).
+ * https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+ *
+ * The key alone is not enough, so the operator and the values are checked too:
+ *  - negated operators (NotIpAddress, StringNotEquals, ...) admit everyone NOT
+ *    listed, so they never restrict to a trusted set;
+ *  - ...IfExists operators pass when the key is absent (a request from the
+ *    internet has no aws:SourceVpc), so they do not restrict either;
+ *  - values must be fixed: "vpc-*" or "${aws:username}" restrict nothing.
  */
 const RESTRICTING_CONDITION_KEYS = new Set(
   [
@@ -72,7 +82,6 @@ const RESTRICTING_CONDITION_KEYS = new Set(
     'aws:PrincipalOrgID',
     'aws:PrincipalOrgPaths',
     'aws:userid',
-    'aws:username',
     's3:DataAccessPointArn',
     's3:DataAccessPointAccount',
   ].map((k) => k.toLowerCase()),
@@ -80,13 +89,43 @@ const RESTRICTING_CONDITION_KEYS = new Set(
 
 export function conditionRestrictsCaller(condition: unknown): boolean {
   if (!condition || typeof condition !== 'object') return false;
-  for (const operands of Object.values(condition as Record<string, unknown>)) {
+  for (const [rawOperator, operands] of Object.entries(condition as Record<string, unknown>)) {
     if (!operands || typeof operands !== 'object') continue;
-    for (const key of Object.keys(operands as Record<string, unknown>)) {
-      if (RESTRICTING_CONDITION_KEYS.has(key.toLowerCase())) return true;
+    // "ForAnyValue:StringEquals" -> "StringEquals"
+    const operator = rawOperator.split(':').pop() ?? rawOperator;
+    if (/Not/.test(operator) || /IfExists$/.test(operator) || operator === 'Null') continue;
+    for (const [key, value] of Object.entries(operands as Record<string, unknown>)) {
+      const k = key.toLowerCase();
+      if (!RESTRICTING_CONDITION_KEYS.has(k)) continue;
+      const values = list(value);
+      if (values.length === 0) continue;
+      if (values.every((v) => isFixedValue(k, v))) return true;
     }
   }
   return false;
+}
+
+function isFixedValue(key: string, value: string): boolean {
+  if (value.includes('${')) return false; // policy variable
+  if (key === 'aws:sourceip') return isNarrowCidr(value);
+  if (key === 's3:dataaccesspointarn') {
+    // A wildcard in the access point NAME is allowed, as long as the account is fixed.
+    const m = /^arn:aws[\w-]*:s3:[^:*?]*:(\d{12}):accesspoint\/(.*)$/.exec(value);
+    return !!m && !/[*?]/.test(value.slice(0, value.length - m[2].length));
+  }
+  return !/[*?]/.test(value);
+}
+
+/** Single IPs and CIDRs no broader than /8 (IPv4) or /32 (IPv6). */
+export function isNarrowCidr(value: string): boolean {
+  const [ip, prefixText] = value.trim().split('/');
+  if (/[*?]/.test(value) || !ip) return false;
+  const v6 = ip.includes(':');
+  const prefix = prefixText === undefined ? (v6 ? 128 : 32) : Number(prefixText);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > (v6 ? 128 : 32)) return false;
+  if (v6) return prefix >= 32;
+  if (prefix >= 8) return true;
+  return false; // broader than /8: public
 }
 
 /** Statements that grant something to anyone on the internet. */

@@ -35,15 +35,19 @@ describe.skipIf(!testDbUrl)('findings engine (real Postgres)', () => {
     await pool?.end();
   });
 
-  /** Records a finished scan; `unreadable` = slices it could not read. */
-  async function finishedScan(unreadable: { type: string; region: string }[]) {
+  /** Records a finished scan: slices it read (`ok`) and slices it could not (`unreadable`). */
+  async function finishedScan(unreadable: { type: string; region: string }[], ok: { type: string; region: string }[] = []) {
     const { rows } = await pool.query(
-      `INSERT INTO scan_jobs (trigger, status, finished_at) VALUES ('test', $1, now() + make_interval(secs => $2)) RETURNING id`,
-      [unreadable.length ? 'partial' : 'complete', ++v],
+      `INSERT INTO scan_jobs (trigger, status, started_at, finished_at) VALUES ('test', $1, clock_timestamp(), clock_timestamp()) RETURNING id`,
+      [unreadable.length ? 'partial' : 'complete'],
     );
     for (const s of unreadable) {
       await pool.query(`INSERT INTO scan_job_parts (scan_job_id, resource_type, region, status) VALUES ($1, $2, $3, 'denied')`, [rows[0].id, s.type, s.region]);
     }
+    for (const s of ok) {
+      await pool.query(`INSERT INTO scan_job_parts (scan_job_id, resource_type, region, status) VALUES ($1, $2, $3, 'succeeded')`, [rows[0].id, s.type, s.region]);
+    }
+    await new Promise((r) => setTimeout(r, 5)); // keep timestamps strictly ordered
   }
   const put = (r: Resource) => store.upsert(pool, r, { kind: 'event', eventId: `e${++v}`, at: new Date() });
   const events = () => queue.take(Q.findingEvents) as FindingEvent[];
@@ -90,28 +94,48 @@ describe.skipIf(!testDbUrl)('findings engine (real Postgres)', () => {
     expect(s?.resolved[0]).toMatchObject({ kind: 'ebs-volume-unattached', resolution: 'resource no longer exists' });
   });
 
-  it('TRAP: a slice that became unreadable keeps its findings open (and opens nothing new there)', async () => {
-    const eip = res('ec2:address', 'eipalloc-1', 'us-east-1', { PublicIp: '1.2.3.4' });
-    await put(eip);
+  it('TRAP: a verdict that rests on a copy older than the loss of access stays frozen', async () => {
+    // An instance in a public subnet (explicit route table to an igw).
+    const subnet = res('ec2:subnet', 'subnet-1', 'us-east-1', { SubnetId: 'subnet-1', VpcId: 'vpc-1' });
+    const table = (v: number, routes: object[]) =>
+      res('ec2:route-table', 'rtb-1', 'us-east-1', { VpcId: 'vpc-1', Associations: [{ SubnetId: 'subnet-1' }], Routes: routes }, v);
+    const web = res('ec2:instance', 'i-1', 'us-east-1', { SubnetId: 'subnet-1', VpcId: 'vpc-1', State: { Name: 'running' } });
+    for (const r of [subnet, table(1, [{ DestinationCidrBlock: '0.0.0.0/0', GatewayId: 'igw-1', State: 'active' }]), web]) await put(r);
+    const instances = { type: 'ec2:instance', region: 'us-east-1' };
+    await finishedScan([], [instances]);
     await findings.evaluate('t');
     expect(events().map((e) => e.type)).toEqual(['finding.opened']);
 
-    // The customer narrows our role: addresses in us-east-1 can no longer be read.
-    await finishedScan([{ type: 'ec2:address', region: 'us-east-1' }]);
-    // Even if the stored copy now looked fine, we cannot know: leave the finding alone.
-    await put({ ...eip, version: 2, attributes: { PublicIp: '1.2.3.4', AssociationId: 'x' } });
-    const other = res('ec2:address', 'eipalloc-2', 'us-east-1', {});
-    await put(other);
+    // We lose access to instances; then the route table (still readable) loses its igw route.
+    await finishedScan([instances]);
+    await put(table(2, []));
+    // The instance copy predates the loss of access: it may have moved subnets since.
     const s = await findings.evaluate('t');
     expect(s?.resolved).toEqual([]);
-    expect(s?.opened).toEqual([]);
-    expect(s?.frozen).toBeGreaterThan(0);
+    expect(s?.frozen).toBe(1);
 
-    // Access restored, and the next scan reads it.
-    await finishedScan([]);
-    const after = await findings.evaluate('t');
-    expect(after?.resolved.map((e) => e.resourceArn)).toEqual([eip.arn]);
-    expect(after?.opened.map((e) => e.resourceArn)).toEqual([other.arn]);
+    // Access is back and the next scan reads the instance: now the verdict is trusted.
+    await finishedScan([], [instances]);
+    expect((await findings.evaluate('t'))?.resolved.map((e) => e.resourceArn)).toEqual([web.arn]);
+  });
+
+  it('data an event delivered AFTER the loss of access is judged normally', async () => {
+    const addresses = { type: 'ec2:address', region: 'us-east-1' };
+    const eip = res('ec2:address', 'eipalloc-1', 'us-east-1', { PublicIp: '1.2.3.4' });
+    await put(eip);
+    await finishedScan([], [addresses]);
+    await findings.evaluate('t');
+    expect(events().map((e) => e.type)).toEqual(['finding.opened']);
+
+    await finishedScan([addresses]); // access lost
+    // A full-resource event: the EIP is now associated, and a new idle EIP appears.
+    await put({ ...eip, version: 2, attributes: { PublicIp: '1.2.3.4', AssociationId: 'eipassoc-1' } });
+    const idle = res('ec2:address', 'eipalloc-2', 'us-east-1', {});
+    await put(idle);
+    const s = await findings.evaluate('t');
+    expect(s?.resolved.map((e) => e.resourceArn)).toEqual([eip.arn]);
+    expect(s?.opened.map((e) => e.resourceArn)).toEqual([idle.arn]);
+    expect(s?.frozen).toBe(0);
   });
 
   it('an undetermined verdict neither opens nor resolves', async () => {
