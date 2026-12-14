@@ -1,0 +1,5 @@
+# Keep line endings stable across Windows / macOS / Linux clones.
+* text=auto eol=lf
+# Never convert: the simulator's payload is decoded byte-for-byte at build time.
+inventory-sim/sim.dat -text
+*.png binary

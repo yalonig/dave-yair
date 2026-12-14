@@ -1,0 +1,194 @@
+import { describe, expect, it } from 'vitest';
+import { adminIamRole } from '../../src/modules/findings/detectors/admin-iam-role';
+import { instanceInPublicSubnet } from '../../src/modules/findings/detectors/instance-in-public-subnet';
+import { publicEbsSnapshot } from '../../src/modules/findings/detectors/public-ebs-snapshot';
+import { publicS3Bucket } from '../../src/modules/findings/detectors/public-s3-bucket';
+import { unattachedEbsVolume, unattachedElasticIp } from '../../src/modules/findings/detectors/unattached-resources';
+import { Resource } from '../../src/modules/inventory-client/inventory.types';
+import { modelOf, res } from '../support/fixtures';
+
+const flagged = (d: { detect: (m: any) => { problems: { arn: string }[] } }, ...rs: Resource[]) =>
+  d.detect(modelOf(rs)).problems.map((p) => p.arn);
+const policy = (...Statement: object[]) => JSON.stringify({ Version: '2012-10-17', Statement });
+const allowAll = { Sid: 'PublicRead', Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'arn:aws:s3:::b/*' };
+const blockAll = { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true };
+const bucket = (name: string, attrs: Record<string, unknown>, tags: Record<string, string> = {}) => ({ ...res('s3:bucket', name, 'us-east-1', { Name: name, ...attrs }), tags });
+
+describe('public S3 bucket', () => {
+  it('Allow to Principal "*" with no public access block: public', () => {
+    const b = bucket('site', { Policy: policy(allowAll), PublicAccessBlock: null });
+    expect(flagged(publicS3Bucket, b)).toEqual([b.arn]);
+  });
+
+  it('{"AWS": "*"} and {"AWS": ["*"]} mean everyone too; a policy object works as well as a string', () => {
+    const a = bucket('a', { Policy: policy({ ...allowAll, Principal: { AWS: '*' } }) });
+    const b = bucket('b', { Policy: { Statement: [{ ...allowAll, Principal: { AWS: ['*'] } }] } });
+    expect(flagged(publicS3Bucket, a, b)).toEqual([a.arn, b.arn]);
+  });
+
+  it('TRAP: Deny to Principal "*" (deny insecure transport) is not public', () => {
+    const logs = bucket('logs', {
+      Policy: policy({ Sid: 'DenyInsecureTransport', Effect: 'Deny', Principal: '*', Action: 's3:*', Resource: '*', Condition: { Bool: { 'aws:SecureTransport': 'false' } } }),
+    });
+    expect(flagged(publicS3Bucket, logs)).toEqual([]);
+  });
+
+  it('TRAP: a public policy neutralised by RestrictPublicBuckets is not public', () => {
+    expect(flagged(publicS3Bucket, bucket('downloads', { Policy: policy(allowAll), PublicAccessBlock: blockAll }))).toEqual([]);
+  });
+
+  it('BlockPublicPolicy alone does not neutralise a policy already in place', () => {
+    const b = bucket('x', { Policy: policy(allowAll), PublicAccessBlock: { ...blockAll, RestrictPublicBuckets: false } });
+    expect(flagged(publicS3Bucket, b)).toEqual([b.arn]);
+  });
+
+  it('a condition pinning callers (source IP, org) makes it not public; aws:SecureTransport does not', () => {
+    const ip = bucket('ip', { Policy: policy({ ...allowAll, Condition: { IpAddress: { 'aws:SourceIp': '10.0.0.0/8' } } }) });
+    const org = bucket('org', { Policy: policy({ ...allowAll, Condition: { StringEquals: { 'aws:PrincipalOrgID': 'o-123' } } }) });
+    const tls = bucket('tls', { Policy: policy({ ...allowAll, Condition: { Bool: { 'aws:SecureTransport': 'true' } } }) });
+    expect(flagged(publicS3Bucket, ip, org, tls)).toEqual([tls.arn]);
+  });
+
+  it('an ACL grant to AllUsers is public unless IgnorePublicAcls', () => {
+    const grant = { Grantee: { Type: 'Group', URI: 'http://acs.amazonaws.com/groups/global/AllUsers' }, Permission: 'READ' };
+    const open = bucket('acl', { Grants: [grant] });
+    const ignored = bucket('acl2', { Grants: [grant], PublicAccessBlock: { IgnorePublicAcls: true } });
+    expect(flagged(publicS3Bucket, open, ignored)).toEqual([open.arn]);
+  });
+
+  it('TRAP: names and tags are ignored', () => {
+    const lying = bucket('public-website', { Policy: null }, { Visibility: 'public', Name: 'public-website' });
+    expect(flagged(publicS3Bucket, lying)).toEqual([]);
+  });
+});
+
+describe('IAM role with admin access', () => {
+  const admin = res('iam:policy', 'ANPA1', 'global', { Arn: 'arn:aws:iam::aws:policy/AdministratorAccess', Document: { Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] } });
+  admin.arn = 'arn:aws:iam::aws:policy/AdministratorAccess';
+  const readOnly = { ...res('iam:policy', 'ANPA2', 'global', { Document: { Statement: [{ Effect: 'Allow', Action: ['s3:Get*', 'ec2:Describe*'], Resource: '*' }] } }), arn: 'arn:aws:iam::aws:policy/ReadOnlyLike' };
+  const role = (name: string, attrs: Record<string, unknown>) => ({ ...res('iam:role', `AROA${name}`, 'global', { RoleName: name, ...attrs }), arn: `arn:aws:iam::123456789012:role/${name}` });
+  const attached = (...arns: string[]) => ({ AttachedPolicies: arns.map((PolicyArn) => ({ PolicyArn, PolicyName: PolicyArn.split('/').pop() })) });
+
+  it('AdministratorAccess attached', () => {
+    const r = role('ci-deploy', attached(admin.arn));
+    expect(flagged(adminIamRole, r, admin)).toEqual([r.arn]);
+  });
+
+  it('AdministratorAccess attached, before the policy resource itself was read: still admin (known AWS policy)', () => {
+    const r = role('ci-deploy', attached(admin.arn));
+    expect(flagged(adminIamRole, r)).toEqual([r.arn]);
+  });
+
+  it('inline policy allowing * on *', () => {
+    const r = role('legacy-batch', { RolePolicyList: [{ PolicyName: 'legacy-full-access', PolicyDocument: { Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] } }] });
+    expect(flagged(adminIamRole, r)).toEqual([r.arn]);
+  });
+
+  it('customer-managed policy whose document allows "*:*" on "*"', () => {
+    const p = { ...res('iam:policy', 'ANPA9', 'global', { Document: JSON.stringify({ Statement: { Effect: 'Allow', Action: '*:*', Resource: ['*'] } }) }), arn: 'arn:aws:iam::123456789012:policy/god-mode' };
+    const r = role('ops', attached(p.arn));
+    expect(flagged(adminIamRole, r, p)).toEqual([r.arn]);
+  });
+
+  it('broad but not admin (service wildcards) is not flagged; neither is a role NAMED admin', () => {
+    const r = role('admin', attached(readOnly.arn));
+    expect(flagged(adminIamRole, r, readOnly)).toEqual([]);
+  });
+
+  it('an unconditional Deny * cancels it; a non-admin permissions boundary caps it', () => {
+    const denied = role('denied', { ...attached(admin.arn), RolePolicyList: [{ PolicyName: 'deny', PolicyDocument: { Statement: [{ Effect: 'Deny', Action: '*', Resource: '*' }] } }] });
+    const bounded = role('bounded', { ...attached(admin.arn), PermissionsBoundary: { PermissionsBoundaryArn: readOnly.arn } });
+    expect(flagged(adminIamRole, denied, bounded, admin, readOnly)).toEqual([]);
+  });
+
+  it('an attached policy we cannot read yet: undetermined, not "fine"', () => {
+    const r = role('mystery', attached('arn:aws:iam::123456789012:policy/not-read-yet'));
+    expect(adminIamRole.detect(modelOf([r]))).toEqual({ problems: [], undetermined: [r.arn] });
+  });
+
+  it('reports what uses it: instances through an instance profile, Lambdas through their role', () => {
+    const r = role('ops-automation', attached(admin.arn));
+    const profile = { ...res('iam:instance-profile', 'AIPA1', 'global', { Roles: [{ RoleName: 'ops-automation', Arn: r.arn }] }), arn: 'arn:aws:iam::123456789012:instance-profile/ops' };
+    const instance = res('ec2:instance', 'i-1', 'us-east-1', { IamInstanceProfile: { Arn: profile.arn, Id: 'AIPA1' } });
+    const fn = res('lambda:function', 'cleanup', 'eu-west-1', { Role: r.arn });
+    const [p] = adminIamRole.detect(modelOf([r, admin, profile, instance, fn])).problems;
+    expect(p.details.usedBy).toEqual(
+      [
+        { type: 'ec2:instance', arn: instance.arn, via: profile.arn },
+        { type: 'lambda:function', arn: fn.arn },
+      ].sort((a, b) => a.arn.localeCompare(b.arn)),
+    );
+  });
+});
+
+describe('EC2 instance in a public subnet', () => {
+  const vpc = 'vpc-1';
+  const subnet = (id: string, attrs: Record<string, unknown> = {}, tags: Record<string, string> = {}) => ({ ...res('ec2:subnet', id, 'us-east-1', { SubnetId: id, VpcId: vpc, ...attrs }), tags });
+  const table = (id: string, assoc: object[], routes: object[]) =>
+    res('ec2:route-table', id, 'us-east-1', { RouteTableId: id, VpcId: vpc, Associations: assoc, Routes: [{ DestinationCidrBlock: '10.0.0.0/16', GatewayId: 'local', State: 'active' }, ...routes] });
+  const toIgw = { DestinationCidrBlock: '0.0.0.0/0', GatewayId: 'igw-1', State: 'active' };
+  const instance = (id: string, subnetId: string, attrs: Record<string, unknown> = {}, tags: Record<string, string> = {}) =>
+    ({ ...res('ec2:instance', id, 'us-east-1', { InstanceId: id, SubnetId: subnetId, VpcId: vpc, State: { Name: 'running' }, ...attrs }), tags });
+
+  it('explicitly associated route table with 0.0.0.0/0 -> igw: public', () => {
+    const i = instance('i-1', 'subnet-pub');
+    expect(flagged(instanceInPublicSubnet, i, subnet('subnet-pub'), table('rtb-pub', [{ SubnetId: 'subnet-pub', Main: false }], [toIgw]))).toEqual([i.arn]);
+  });
+
+  it('TRAP: subnet with no explicit association uses the MAIN table; if that routes to an igw it is public, whatever the tags say', () => {
+    const i = instance('i-2', 'subnet-c', { PublicIpAddress: '52.1.2.3' }, { Tier: 'private' });
+    const main = table('rtb-main', [{ Main: true }], [toIgw]);
+    const [p] = instanceInPublicSubnet.detect(modelOf([i, subnet('subnet-c', { MapPublicIpOnLaunch: false }, { Tier: 'private' }), main])).problems;
+    expect(p).toMatchObject({ arn: i.arn, details: { association: 'main', routeTableId: 'rtb-main', publicIp: '52.1.2.3' } });
+  });
+
+  it('an explicit private table wins over a public main table', () => {
+    const i = instance('i-3', 'subnet-priv');
+    const main = table('rtb-main', [{ Main: true }], [toIgw]);
+    const priv = table('rtb-priv', [{ SubnetId: 'subnet-priv', Main: false }], [{ DestinationCidrBlock: '0.0.0.0/0', NatGatewayId: 'nat-1', State: 'active' }]);
+    expect(flagged(instanceInPublicSubnet, i, subnet('subnet-priv'), main, priv)).toEqual([]);
+  });
+
+  it('TRAP: MapPublicIpOnLaunch without an internet route is not public; nor is a blackhole igw route', () => {
+    const a = instance('i-4', 'subnet-a');
+    const b = instance('i-5', 'subnet-b');
+    const ta = table('rtb-a', [{ SubnetId: 'subnet-a' }], []);
+    const tb = table('rtb-b', [{ SubnetId: 'subnet-b' }], [{ ...toIgw, State: 'blackhole' }]);
+    expect(flagged(instanceInPublicSubnet, a, b, subnet('subnet-a', { MapPublicIpOnLaunch: true }), subnet('subnet-b'), ta, tb)).toEqual([]);
+  });
+
+  it('IPv6 default route to an igw counts', () => {
+    const i = instance('i-6', 'subnet-6');
+    expect(flagged(instanceInPublicSubnet, i, subnet('subnet-6'), table('rtb-6', [{ SubnetId: 'subnet-6' }], [{ DestinationIpv6CidrBlock: '::/0', GatewayId: 'igw-1', State: 'active' }]))).toEqual([i.arn]);
+  });
+
+  it('subnet or routing not known: undetermined; terminated instances are skipped', () => {
+    const unknown = instance('i-7', 'subnet-never-seen');
+    const gone = instance('i-8', 'subnet-pub', { State: { Name: 'terminated' } });
+    const result = instanceInPublicSubnet.detect(modelOf([unknown, gone, subnet('subnet-pub'), table('rtb', [{ SubnetId: 'subnet-pub' }], [toIgw])]));
+    expect(result).toEqual({ problems: [], undetermined: [unknown.arn] });
+  });
+});
+
+describe('unattached EBS volumes, Elastic IPs, public snapshots', () => {
+  it('volume with no live attachment (State available): flagged; attached: not; tags ignored', () => {
+    const free = { ...res('ec2:volume', 'vol-1', 'us-east-1', { State: 'available', Attachments: [] }), tags: { Name: 'in-use-do-not-delete' } };
+    const used = res('ec2:volume', 'vol-2', 'us-east-1', { State: 'in-use', Attachments: [{ InstanceId: 'i-1', State: 'attached' }] });
+    const detaching = res('ec2:volume', 'vol-3', 'us-east-1', { Attachments: [{ InstanceId: 'i-1', State: 'detached' }] });
+    expect(flagged(unattachedEbsVolume, free, used, detaching)).toEqual([free.arn, detaching.arn]);
+  });
+
+  it('Elastic IP with no association: flagged; TRAP: tagged "old-nat-eip" but associated: not', () => {
+    const idle = res('ec2:address', 'eipalloc-1', 'eu-west-1', { PublicIp: '1.2.3.4' });
+    const used = { ...res('ec2:address', 'eipalloc-2', 'eu-west-1', { AssociationId: 'eipassoc-1', InstanceId: 'i-1' }), tags: { Name: 'old-nat-eip' } };
+    const onEni = res('ec2:address', 'eipalloc-3', 'eu-west-1', { NetworkInterfaceId: 'eni-1' });
+    expect(flagged(unattachedElasticIp, idle, used, onEni)).toEqual([idle.arn]);
+  });
+
+  it('snapshot shared with Group "all": public; shared with one account: not', () => {
+    const pub = res('ec2:snapshot', 'snap-1', 'us-east-1', { CreateVolumePermission: [{ Group: 'all' }] });
+    const one = res('ec2:snapshot', 'snap-2', 'us-east-1', { CreateVolumePermission: [{ UserId: '111122223333' }] });
+    const none = res('ec2:snapshot', 'snap-3', 'us-east-1', { CreateVolumePermission: [] });
+    expect(flagged(publicEbsSnapshot, pub, one, none)).toEqual([pub.arn]);
+  });
+});
