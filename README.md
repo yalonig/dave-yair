@@ -8,7 +8,8 @@ unattached EBS volumes and Elastic IPs, and, as the worked "add a new type" exam
 publicly shared EBS snapshots.
 
 **Read next:** [`docs/DESIGN.md`](docs/DESIGN.md), the design note (queue, storage, reconciliation,
-scale, ReadOnlyAccess, extending, next steps, feedback on the brief).
+scale, ReadOnlyAccess, extending, next steps, feedback on the brief), and, for the details behind
+it, [`docs/DESIGN-details.md`](docs/DESIGN-details.md).
 
 ## Run it
 
@@ -88,7 +89,7 @@ SELECT queue, data, error FROM dead_letters;                           -- jobs t
 `http://localhost:3000/metrics` (Prometheus text). Read from Postgres at scrape time, so one endpoint
 covers all three processes: resources by type, scans by status, age of the last scan and of the last
 *complete* scan, webhook outcomes and duplicates, open findings by kind and severity, queue backlog,
-dead letters. What each is for: [DESIGN.md](docs/DESIGN.md#observability).
+dead letters. What each is for: [DESIGN-details.md](docs/DESIGN-details.md#observability).
 
 ## Configuration
 
@@ -102,7 +103,7 @@ All optional; set in `.env` or the `environment:` block of `docker-compose.yml`.
 | `RESCAN_INTERVAL_MINUTES` | `1` | Full rescan cadence (a scan of this account is ~40 requests, ~5 s) |
 | `INVENTORY_RPS` / `INVENTORY_CONCURRENCY` | `8` / `4` | Request budget for the inventory API (the sim allows 10 rps) |
 | `INVENTORY_MAX_ATTEMPTS` / `INVENTORY_TIMEOUT_MS` | `6` / `10000` | Retries for 5xx, timeouts, network errors (429s have their own budget) |
-| `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | Used only if the sim's catalog cannot be read |
+| `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | Regions every scan reads (the account's three) |
 | `SCAN_PART_STALE_SECONDS` | `60` | A scan part with no heartbeat for this long belongs to a dead worker: marked failed, scan closes partial |
 | `SCAN_TIMEOUT_MINUTES` | `15` | Backstop: a scan still running after this is marked failed |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | Max age of a webhook timestamp (replay protection) |
@@ -129,13 +130,15 @@ The test helper refuses any database whose name does not end in `_test`.
 **End-to-end verifier.** `backend/scripts/verify-against-sim.py` re-reads the sim over HTTP and checks
 everything stored against it, independently of the backend's code: model vs sim, relationships vs
 attributes, findings re-derived from raw attributes, one `opened` (and at most one `resolved`) event per
-finding, all webhooks processed, no stuck scans, no dead letters. Needs python3 and `psql`:
+finding, all webhooks processed, no stuck scans, no dead letters. As its answer key it reads the
+sim's undocumented `/admin/state` and `/v1/catalog`, which the backend itself never calls. Needs
+python3 and `psql`:
 
 ```bash
 PGPASSWORD=dave python3 backend/scripts/verify-against-sim.py http://localhost:4000 dave
 ```
 
-Results of running it under the default and much harsher sim settings: [DESIGN.md § Verification](docs/DESIGN.md#verification).
+Results of running it under the default and much harsher sim settings: [DESIGN-details.md § Verification](docs/DESIGN-details.md#verification).
 
 ## Layout
 
@@ -157,10 +160,11 @@ backend/src/
     health/            /healthz, /readyz, /metrics
 backend/test/        unit/, integration/, fakes/ (in-memory inventory API), support/
 backend/scripts/     verify-against-sim.py
-docs/                DESIGN.md (design note), decisions.md (working log), ASSIGNMENT.md (the brief)
+docs/                DESIGN.md (design note), DESIGN-details.md (the details behind it),
+                     decisions.md (working log), ASSIGNMENT.md (the brief)
 infra/               readonly-role.yaml (as provided), scanner-role.yaml (proposed replacement)
 ```
 
 `backend/SUGGESTED.md` was a suggestion; where this layout differs (three entry points, Postgres
-instead of a Neo4j `graph` module, a type registry instead of per-type scanner classes), DESIGN.md
-says why.
+instead of a Neo4j `graph` module, a type registry instead of per-type scanner classes), the design
+note says why.
