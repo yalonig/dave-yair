@@ -148,6 +148,8 @@ them approving it again.
 5. Fuller IAM checks (deny statements in attached policies, organisation policies), or use AWS's
    own IAM Access Analyzer.
 6. Better metrics, and tracing.
+7. Upgrade to NestJS 11 (Express 5) and zod 4, which clears the remaining `npm audit` advisories.
+   Their reachable parts are already closed: see the details file.
 
 ## What the brief got wrong, or could ask better
 
