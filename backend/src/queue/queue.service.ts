@@ -123,11 +123,6 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Removes a pg-boss cron schedule left by an earlier version, if any. */
-  async unschedule(name: QueueName) {
-    await this.boss.unschedule(name).catch(() => undefined);
-  }
-
   async onModuleDestroy() {
     await this.boss.stop({ graceful: true, wait: true, timeout: 10_000 });
   }

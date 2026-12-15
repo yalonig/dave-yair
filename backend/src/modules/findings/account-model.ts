@@ -72,11 +72,6 @@ export class AccountModel {
     return (this.outgoing.get(r.arn) ?? []).filter((e) => e.kind === kind).map((e) => e.target);
   }
 
-  /** Resources this one points to with an edge of `kind` (unresolvable refs dropped). */
-  related(r: ModelResource, kind: string): ModelResource[] {
-    return this.refs(r, kind).flatMap((ref) => this.find(ref) ?? []);
-  }
-
   /** Resources that point at this one with an edge of `kind` (by its id or its ARN). */
   referencing(r: ModelResource, kind: string): ModelResource[] {
     const edges = [...(this.incoming.get(r.arn) ?? []), ...(r.id ? this.incoming.get(r.id) ?? [] : [])];
@@ -99,10 +94,6 @@ export class AccountModel {
   private unreadableSlice(r: ModelResource): UnreadableSlice | undefined {
     const global = resourceType(r.type)?.scope === 'global';
     return this.unreadable.find((s) => s.type === r.type && (global || s.region === r.region));
-  }
-
-  get size(): number {
-    return this.byArn.size;
   }
 }
 

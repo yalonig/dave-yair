@@ -33,5 +33,3 @@ export interface Detector {
   resourceTypes: string[];
   detect(model: AccountModel): DetectionResult;
 }
-
-export const nothing = (): DetectionResult => ({ problems: [], undetermined: [] });

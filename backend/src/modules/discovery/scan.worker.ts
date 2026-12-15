@@ -47,7 +47,6 @@ export class ScanWorker implements OnApplicationBootstrap, OnModuleDestroy {
       await this.scans.finalize(job.data);
     });
 
-    await this.queue.unschedule(Q.scanStart); // drop a pg-boss cron schedule from an older version
     // The startup scan claims the current window, so the first tick does not scan
     // again seconds later (and a restart within a window adds no extra scan).
     await this.requestScan('startup');
