@@ -2,7 +2,7 @@ import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { AppConfig } from '../../src/config/config';
 import { DbService } from '../../src/db/db.service';
-import { FindingEvent, FindingsService } from '../../src/modules/findings/findings.service';
+import { FindingEvent, FindingsService, sameJson } from '../../src/modules/findings/findings.service';
 import { Resource } from '../../src/modules/inventory-client/inventory.types';
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
 import { Q } from '../../src/queue/queues';
@@ -52,6 +52,23 @@ describe.skipIf(!testDbUrl)('findings engine (real Postgres)', () => {
   const put = (r: Resource) => store.upsert(pool, r, { kind: 'event', eventId: `e${++v}`, at: new Date() });
   const events = () => queue.take(Q.findingEvents) as FindingEvent[];
   const bucket = (version: number, policy: string | null) => res('s3:bucket', 'site', 'global', { Name: 'site', Policy: policy }, version);
+
+  it('REVIEW: an unchanged open finding is not rewritten on every check (jsonb reorders keys)', async () => {
+    await put(bucket(1, JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'arn:aws:s3:::site/*' }] })));
+    await findings.evaluate('first');
+    const before = (await pool.query("SELECT id, updated_at FROM findings WHERE status = 'open'")).rows;
+    expect(before).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 20));
+    await findings.evaluate('second, nothing changed');
+    const after = (await pool.query("SELECT id, updated_at FROM findings WHERE status = 'open'")).rows;
+    expect(after).toEqual(before); // same row, same updated_at: no write
+  });
+
+  it('sameJson ignores key order but not values', () => {
+    expect(sameJson({ a: 1, b: { c: [1, { d: 2, e: 3 }] } }, { b: { c: [1, { e: 3, d: 2 }] }, a: 1 })).toBe(true);
+    expect(sameJson({ a: [1, 2] }, { a: [2, 1] })).toBe(false);
+    expect(sameJson({ a: null }, { a: 0 })).toBe(false);
+  });
 
   it('opens once, stays quiet while the problem persists, resolves once', async () => {
     await put(bucket(1, publicPolicy));

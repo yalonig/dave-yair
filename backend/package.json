@@ -10,7 +10,9 @@
     "start:findings-log": "node dist/main-findings-log.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run test/unit",
-    "test:integration": "vitest run test/integration"
+    "test:integration": "vitest run test/integration",
+    "replay-dead-letters": "node dist/main-replay-dead-letters.js",
+    "lint": "eslint ."
   },
   "dependencies": {
     "@nestjs/common": "10.4.22",
@@ -24,10 +26,13 @@
     "zod": "3.23.8"
   },
   "devDependencies": {
+    "@eslint/js": "9.39.5",
     "@types/express": "4.17.21",
     "@types/node": "22.10.2",
     "@types/pg": "8.11.10",
+    "eslint": "9.39.5",
     "typescript": "5.6.3",
+    "typescript-eslint": "8.76.0",
     "vitest": "2.1.8"
   }
 }

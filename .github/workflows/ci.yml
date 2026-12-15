@@ -1,0 +1,63 @@
+# Runs on every push and pull request: typecheck, lint, every test (unit,
+# integration against real Postgres and pg-boss, and against the real
+# simulator), plus the checks that the Docker setup still builds and parses.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dave
+          POSTGRES_PASSWORD: dave
+          POSTGRES_DB: dave_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dave"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgres://dave:dave@localhost:5432/dave_test
+      INVENTORY_API_URL: http://localhost:4000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Start the simulator (the provided one, unchanged)
+        working-directory: .
+        run: |
+          docker build -t inventory-sim ./inventory-sim
+          docker run -d --name sim -p 4000:4000 -e SIM_TIMELINE=manual -e SIM_SCALE=20 inventory-sim
+          for i in $(seq 1 30); do curl -sf localhost:4000/healthz && exit 0; sleep 1; done; docker logs sim; exit 1
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run test:integration
+      - run: npm run build
+
+      - name: Docker setup still parses and builds
+        working-directory: .
+        run: |
+          docker compose config --quiet
+          docker build -t daveio-backend:ci ./backend

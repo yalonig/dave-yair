@@ -102,11 +102,15 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Registers `concurrency` independent pollers for a queue. A handler that
-   * throws fails the job, which pg-boss retries per the queue definition.
+   * throws fails that job, which pg-boss retries per the queue definition, then
+   * dead-letters.
    *
-   * With batchSize > 1 each poll takes up to that many jobs, oldest first, and
-   * handles them one by one in that order: for cheap handlers (logging) this
-   * keeps up with bursts that one-job-per-poll would trail behind.
+   * Each poll takes up to `batchSize` jobs, oldest first, and handles them one
+   * by one. Batches matter for throughput: a poller that finds work waits until
+   * half a second has passed since its last fetch, so one job per fetch caps a
+   * poller at 2 jobs a second. A failing job is failed on its own, so it never
+   * takes the rest of its batch down with it: pg-boss then completes only the
+   * jobs still active.
    */
   async work<T extends object>(
     name: QueueName,
@@ -118,7 +122,14 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
     for (let i = 0; i < concurrency; i++) {
       const options = { batchSize, pollingIntervalSeconds: 0.5, includeMetadata: opts.includeMetadata ?? false } as PgBoss.WorkOptions;
       await this.boss.work<T>(name, options as any, async (jobs: PgBoss.Job<T>[]) => {
-        for (const job of jobs) await handler(job);
+        for (const job of jobs) {
+          try {
+            await handler(job);
+          } catch (err) {
+            log.warn({ queue: name, jobId: job.id, err: err instanceof Error ? err.message : String(err) }, 'job failed; it will be retried');
+            await this.boss.fail(name, job.id, err instanceof Error ? { message: err.message, stack: err.stack } : { message: String(err) });
+          }
+        }
       });
     }
   }

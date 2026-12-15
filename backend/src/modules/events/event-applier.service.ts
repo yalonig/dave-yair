@@ -9,6 +9,7 @@ import { Resource, ResourceSchema } from '../inventory-client/inventory.types';
 import { ResourceStore } from '../inventory-store/resource-store';
 import { DeleteDecision, UpsertDecision } from '../inventory-store/write-decision';
 import { resourceType } from '../resource-types/registry';
+import { requestAfterCommit } from '../findings/request-evaluation';
 import { DELETION_EVENT, FULL_RESOURCE_EVENTS, InventoryEvent, InventoryEventJob } from './event.types';
 
 const log = createLogger('events');
@@ -126,7 +127,11 @@ export class EventApplierService {
   /**
    * Stores the outcome on the event's row (created if the intake row is missing)
    * and, if the model changed, requests a findings evaluation in the same
-   * transaction: a committed change can never miss its evaluation.
+   * transaction, so a crash cannot lose the request. That alone is not enough:
+   * findings-evaluate holds at most one waiting job, so if one is already
+   * waiting, this request is dropped, and if that waiting job starts before this
+   * transaction commits, it never sees this change. report() therefore asks
+   * again after the commit (see requestAfterCommit).
    */
   private async record(tx: Sql, event: InventoryEvent, outcome: EventOutcome, detail: string | null, modelChanged: boolean) {
     if (modelChanged) await this.queue.send(Q.findingsEvaluate, { trigger: `event ${event.eventId}` }, { tx });
@@ -139,7 +144,8 @@ export class EventApplierService {
     return { outcome, detail, modelChanged };
   }
 
-  private report(event: InventoryEvent, r: { outcome: EventOutcome; detail: string | null; modelChanged: boolean }): ApplyResult {
+  private async report(event: InventoryEvent, r: { outcome: EventOutcome; detail: string | null; modelChanged: boolean }): Promise<ApplyResult> {
+    if (r.modelChanged) await requestAfterCommit(this.queue, `event ${event.eventId}`);
     const fields = { eventId: event.eventId, type: event.type, arn: event.arn, version: event.version, outcome: r.outcome, detail: r.detail };
     const message: Record<EventOutcome, string> = {
       applied: 'event applied',
@@ -187,3 +193,4 @@ function fromDelete(decision: DeleteDecision, stored: number | null): [EventOutc
       return ['stale', `stored version ${stored} is not older than the deletion`, false];
   }
 }
+

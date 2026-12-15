@@ -14,8 +14,9 @@ export class EventsWorker implements OnApplicationBootstrap {
 
   async onApplicationBootstrap() {
     // Several in parallel is safe: writes to one ARN are serialised and version-guarded.
+    // Batches of 20 per poll: one job per poll would cap the worker at ~8 events a second.
     await this.queue.work<InventoryEventJob>(Q.inventoryEvent, 4, async (job) => {
       await this.applier.apply(job.data);
-    });
+    }, { batchSize: 20 });
   }
 }

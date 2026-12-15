@@ -142,6 +142,26 @@ Resources:
                   - ec2:GetConsoleOutput
                   - ec2:GetConsoleScreenshot
                 Resource: "*"
+              # SecurityAudit also grants "configuration" reads whose answers often
+              # carry secrets: startup scripts, environment variables, templates
+              # with parameters. The inventory needs none of them.
+              - Sid: NoSecretsInConfiguration
+                Effect: Deny
+                Action:
+                  - ec2:DescribeInstanceAttribute          # instance user data
+                  - ec2:DescribeLaunchTemplateVersions     # user data in launch templates
+                  - ecs:DescribeTaskDefinition             # container environment variables
+                  - cloudformation:GetTemplate             # templates, often with embedded values
+                  - codebuild:BatchGetProjects             # build environment variables
+                  - batch:DescribeJobDefinitions           # job environment variables
+                  - apprunner:DescribeService              # service environment variables
+                  - elasticbeanstalk:DescribeConfigurationSettings  # environment properties
+                  - states:DescribeStateMachine            # definitions can embed values
+                  - datapipeline:GetPipelineDefinition     # pipeline parameters
+                Resource: "*"
+              # Not denied, because the inventory needs it: lambda:ListFunctions
+              # returns each function's environment variables. The backend should
+              # drop them before storing anything (see the design note).
       Tags:
         - Key: ManagedBy
           Value: dave.io

@@ -176,7 +176,7 @@ export class FindingsService {
       if (frozen.has(k)) continue;
       const still = detected.get(k);
       if (still) {
-        if (JSON.stringify(still.details) !== JSON.stringify(f.details)) {
+        if (!sameJson(still.details, f.details)) {
           await tx.query('UPDATE findings SET details = $2, updated_at = $3 WHERE id = $1', [f.id, JSON.stringify(still.details), now]);
           log.debug({ findingId: f.id, kind: f.kind, resourceArn: f.resource_arn }, 'finding details changed (still open)');
         }
@@ -200,6 +200,23 @@ export class FindingsService {
     const openCount = open.length + opened.length - resolved.length;
     return { opened, resolved, open: openCount, frozen: frozen.size };
   }
+}
+
+/**
+ * Deep equality for JSON values, ignoring key order. Postgres stores jsonb with
+ * its keys reordered, so comparing JSON.stringify output would report a change
+ * on every evaluation and rewrite every open finding each time.
+ */
+export function sameJson(a: unknown, b: unknown): boolean {
+  return canonical(a) === canonical(b);
+}
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'null';
 }
 
 function key(kind: string, arn: string) {

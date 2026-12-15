@@ -1,12 +1,15 @@
 import 'reflect-metadata';
-import { INestApplication, Module } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
+import { gzipSync } from 'node:zlib';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { APP_CONFIG, AppConfig } from '../../src/config/config';
 import { DbService } from '../../src/db/db.service';
 import { EventIntakeService } from '../../src/modules/events/event-intake.service';
 import { WebhookController } from '../../src/modules/events/webhook.controller';
+import { configureHttp } from '../../src/http-setup';
 import { signWebhook } from '../../src/modules/events/webhook-signature';
 import { Q } from '../../src/queue/queues';
 import { RecordingQueue } from '../support/fixtures';
@@ -21,7 +24,7 @@ const SECRET = 'test-secret';
 describe.skipIf(!testDbUrl)('POST /webhooks/inventory over HTTP (real Postgres)', () => {
   let pool: Pool;
   let db: DbService;
-  let app: INestApplication;
+  let app: NestExpressApplication;
   let url: string;
   const queue = new RecordingQueue();
 
@@ -38,7 +41,8 @@ describe.skipIf(!testDbUrl)('POST /webhooks/inventory over HTTP (real Postgres)'
         { provide: APP_CONFIG, useValue: config },
       ],
     })(TestModule);
-    app = await NestFactory.create(TestModule, { rawBody: true, logger: false, abortOnError: false });
+    app = await NestFactory.create<NestExpressApplication>(TestModule, { rawBody: true, logger: false, abortOnError: false });
+    configureHttp(app);
     await app.listen(0, '127.0.0.1');
     url = `${await app.getUrl()}/webhooks/inventory`;
   });
@@ -109,6 +113,26 @@ describe.skipIf(!testDbUrl)('POST /webhooks/inventory over HTTP (real Postgres)'
     expect((await post(JSON.stringify(event({ version: 'two' })))).status).toBe(400);
     expect((await post(JSON.stringify(event()), { eventId: 'evt_other' })).status).toBe(400);
     expect((await pool.query('SELECT count(*)::int AS n FROM received_events')).rows[0].n).toBe(0);
+  });
+
+  it('REVIEW: a large event (a resource of ~300 KB) is accepted; over 1 MB is refused (413)', async () => {
+    const big = (bytes: number) => event({ type: 'resource.updated', resource: {
+      arn: 'arn:aws:ec2:us-east-1:123456789012:instance/i-1', id: 'i-1', type: 'ec2:instance', region: 'us-east-1',
+      accountId: '123456789012', tags: {}, version: 2, lastModified: new Date().toISOString(), attributes: { Blob: 'x'.repeat(bytes) } } });
+    expect((await post(JSON.stringify(big(300_000)))).status).toBe(202);
+    expect((await post(JSON.stringify(big(1_100_000)))).status).toBe(413);
+  });
+
+  it('a compressed body is refused (415), whatever its signature', async () => {
+    const body = JSON.stringify(event());
+    const ts = Math.floor(Date.now() / 1000);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'x-sim-event-id': JSON.parse(body).eventId,
+        'x-sim-timestamp': String(ts), 'x-sim-signature': signWebhook(SECRET, ts, body) },
+      body: gzipSync(body),
+    });
+    expect(res.status).toBe(415);
   });
 
   it('answers well inside the 2 s the sender allows', async () => {

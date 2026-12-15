@@ -1,15 +1,16 @@
 import { arr, obj, str } from '../../resource-types/resource-type';
 import { AccountModel, ModelResource } from '../account-model';
 import { Detector, DetectedProblem } from '../detector';
-import { deniesEverything, grantsFullAdmin } from '../policy';
+import { adminGrant, deniesEverything } from '../policy';
 
 /** Known by ARN, so a role is judged even before the policy resource itself has been read. */
 const AWS_ADMIN_POLICY = 'arn:aws:iam::aws:policy/AdministratorAccess';
 
 /**
  * A role has admin access when its permissions allow every action on every
- * resource: from an attached managed policy (AWS or customer), or from an
- * inline policy. An unconditional Deny * cancels it, and so does a permissions
+ * resource, or amount to it (iam:* on everything, or everything except a few
+ * non-IAM actions: see adminGrant): from an attached managed policy (AWS or
+ * customer), or from an inline policy. An unconditional Deny * cancels it, and so does a permissions
  * boundary that is not itself admin (effective = policies AND boundary).
  *
  * "What uses it": EC2 instances (instance -> instance profile -> role) and
@@ -35,17 +36,18 @@ export const adminIamRole: Detector = {
         if (!arn) continue;
         const verdict = policyIsAdmin(model, arn);
         if (verdict === 'unknown') unknownPolicy = true;
-        else if (verdict) sources.push(`attached policy ${arn}`);
+        else if (verdict) sources.push(verdict === true ? `attached policy ${arn}` : `attached policy ${arn} (${verdict})`);
       }
       for (const p of arr(a.RolePolicyList)) {
-        if (grantsFullAdmin(obj(p).PolicyDocument)) sources.push(`inline policy ${str(obj(p).PolicyName) ?? '(unnamed)'}`);
+        const why = adminGrant(obj(p).PolicyDocument);
+        if (why) sources.push(why === 'allows every action' ? `inline policy ${str(obj(p).PolicyName) ?? '(unnamed)'}` : `inline policy ${str(obj(p).PolicyName) ?? '(unnamed)'} (${why})`);
       }
       const denied = arr(a.RolePolicyList).some((p) => deniesEverything(obj(p).PolicyDocument));
 
       const boundaryArn = str(obj(a.PermissionsBoundary).PermissionsBoundaryArn);
       const boundary = boundaryArn ? policyIsAdmin(model, boundaryArn) : true;
 
-      if (sources.length > 0 && !denied && boundary === true) {
+      if (sources.length > 0 && !denied && isAdmin(boundary)) {
         problems.push({ arn: role.arn, details: { role: a.RoleName ?? role.id, grantedBy: sources, usedBy: usersOf(model, role) } });
       } else if (sources.length === 0 && unknownPolicy) {
         // An attached policy we have not read yet might be the admin one: do not resolve on a guess.
@@ -63,11 +65,12 @@ export const adminIamRole: Detector = {
  * slice became unreadable after we read it: it may have changed since).
  * AWS's AdministratorAccess is known by its ARN either way.
  */
-function policyIsAdmin(model: AccountModel, policyArn: string): boolean | 'unknown' {
+function policyIsAdmin(model: AccountModel, policyArn: string): true | false | 'unknown' | string {
   if (policyArn === AWS_ADMIN_POLICY) return true;
   const policy = model.find(policyArn);
   if (!policy || model.isStale(policy)) return 'unknown';
-  return grantsFullAdmin(policy.attributes.Document);
+  const why = adminGrant(policy.attributes.Document);
+  return why === null ? false : why === 'allows every action' ? true : why;
 }
 
 /** Everything that runs with this role's permissions. */
@@ -80,4 +83,9 @@ function usersOf(model: AccountModel, role: ModelResource): { type: string; arn:
     }
   }
   return users.sort((x, y) => x.arn.localeCompare(y.arn));
+}
+
+/** An admin verdict: full admin (true) or admin-equivalent (the reason why). */
+function isAdmin(verdict: boolean | string): boolean {
+  return verdict === true || (typeof verdict === 'string' && verdict !== 'unknown');
 }

@@ -147,9 +147,35 @@ export function publicGrants(document: unknown): Statement[] {
 
 const everything = (value: unknown) => list(value).some((v) => v === '*' || v === '*:*');
 
-/** An Allow of every action on every resource. */
+/**
+ * Why a policy amounts to full admin, or null. Three shapes, each on every
+ * resource:
+ *   - every action ("*" or "*:*");
+ *   - every IAM action ("iam:*"): the role can attach any policy to itself,
+ *     so it can make itself admin in one call;
+ *   - every action except a few (NotAction), unless IAM is among the
+ *     exceptions: AWS's PowerUserAccess, for example, excludes iam:* and is
+ *     not admin.
+ */
+export function adminGrant(document: unknown): string | null {
+  for (const s of statementsOf(document)) {
+    if (!isAllow(s) || !everything(s.Resource)) continue;
+    const actions = list(s.Action).map((a) => a.toLowerCase());
+    if (actions.includes('*') || actions.includes('*:*')) return 'allows every action';
+    if (actions.includes('iam:*')) return 'allows iam:* on everything, so it can grant itself admin';
+    if (s.NotAction !== undefined) {
+      const excluded = list(s.NotAction).map((a) => a.toLowerCase());
+      if (!excluded.some((a) => a === 'iam:*' || a === '*' || a.startsWith('iam:'))) {
+        return `allows every action except ${excluded.join(', ') || 'none'}`;
+      }
+    }
+  }
+  return null;
+}
+
+/** True if the policy amounts to full admin (see adminGrant). */
 export function grantsFullAdmin(document: unknown): boolean {
-  return statementsOf(document).some((s) => isAllow(s) && everything(s.Action) && everything(s.Resource));
+  return adminGrant(document) !== null;
 }
 
 /** An unconditional Deny of every action on every resource: cancels any Allow. */

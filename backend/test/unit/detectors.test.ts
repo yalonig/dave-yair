@@ -139,6 +139,27 @@ describe('IAM role with admin access', () => {
     });
   });
 
+  // REVIEW: admin detection missed shapes that amount to admin.
+  it.each([
+    ['iam:* on everything: can grant itself admin', [{ Effect: 'Allow', Action: 'iam:*', Resource: '*' }], true],
+    ['IAM:* in any case', [{ Effect: 'Allow', Action: ['s3:*', 'IAM:*'], Resource: '*' }], true],
+    ['everything except a few non-IAM actions (NotAction)', [{ Effect: 'Allow', NotAction: ['s3:DeleteBucket'], Resource: '*' }], true],
+    ['PowerUserAccess shape: NotAction excludes iam:*', [{ Effect: 'Allow', NotAction: ['iam:*', 'organizations:*'], Resource: '*' }], false],
+    ['NotAction excluding some IAM actions', [{ Effect: 'Allow', NotAction: ['iam:CreateUser'], Resource: '*' }], false],
+    ['iam:* on one role only', [{ Effect: 'Allow', Action: 'iam:*', Resource: 'arn:aws:iam::123456789012:role/x' }], false],
+    ['iam:PassRole alone', [{ Effect: 'Allow', Action: 'iam:PassRole', Resource: '*' }], false],
+  ] as const)('%s', (_name, Statement, isAdmin) => {
+    const r = role('shaped', { RolePolicyList: [{ PolicyName: 'p', PolicyDocument: { Statement } }] });
+    expect(flagged(adminIamRole, r)).toEqual(isAdmin ? [r.arn] : []);
+  });
+
+  it('the finding says why an admin-equivalent policy counts', () => {
+    const p = { ...res('iam:policy', 'ANPA7', 'global', { Document: { Statement: [{ Effect: 'Allow', Action: 'iam:*', Resource: '*' }] } }), arn: 'arn:aws:iam::123456789012:policy/iam-admin' };
+    const r = role('ops2', attached(p.arn));
+    const [problem] = adminIamRole.detect(modelOf([r, p])).problems;
+    expect(problem.details.grantedBy).toEqual([`attached policy ${p.arn} (allows iam:* on everything, so it can grant itself admin)`]);
+  });
+
   it('broad but not admin (service wildcards) is not flagged; neither is a role NAMED admin', () => {
     const r = role('admin', attached(readOnly.arn));
     expect(flagged(adminIamRole, r, readOnly)).toEqual([]);

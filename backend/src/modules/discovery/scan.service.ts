@@ -8,6 +8,7 @@ import { INVENTORY_CLIENT, InventoryClient } from '../inventory-client/inventory
 import { AccessDeniedError, InventoryError, InventoryRequestError } from '../inventory-client/inventory.errors';
 import { ScanSlice } from '../inventory-client/inventory.types';
 import { listSlice } from '../inventory-client/list-slice';
+import { requestAfterCommit } from '../findings/request-evaluation';
 import { ResourceStore } from '../inventory-store/resource-store';
 import { RESOURCE_TYPES, resourceType } from '../resource-types/registry';
 import { Deletion, Reconciler } from './reconciler';
@@ -218,6 +219,7 @@ export class ScanService {
       return { scanJobId: job.scanJobId, status, startedAt, partsOk: ok, unreadable, notOffered, deletions } satisfies ScanSummary;
     });
     if (!summary) return null;
+    await requestAfterCommit(this.queue, `scan ${summary.scanJobId} ${summary.status}`); // see requestAfterCommit
 
     for (const d of summary.deletions) {
       log.info(

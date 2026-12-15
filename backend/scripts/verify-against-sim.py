@@ -87,7 +87,15 @@ L = lambda v: [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
 RESTRICT = {'aws:sourceip', 'aws:sourcevpc', 'aws:sourcevpce', 'aws:sourcearn', 'aws:sourceaccount', 'aws:principalorgid', 'aws:principalaccount', 'aws:principalarn'}
 def everyone(p): return p == '*' or (isinstance(p, dict) and '*' in L(p.get('AWS')))
 def restricted(c): return isinstance(c, dict) and any(k.lower() in RESTRICT for ops in c.values() if isinstance(ops, dict) for k in ops)
-def admin_doc(d): return any(s.get('Effect') == 'Allow' and set(L(s.get('Action'))) & {'*', '*:*'} and '*' in L(s.get('Resource')) for s in stmts(d))
+def admin_stmt(s):
+    # Every action, iam:* (it can grant itself admin), or everything except a few non-IAM actions.
+    if s.get('Effect') != 'Allow' or '*' not in L(s.get('Resource')): return False
+    acts = {a.lower() for a in L(s.get('Action'))}
+    if acts & {'*', '*:*', 'iam:*'}: return True
+    if s.get('NotAction') is not None:
+        return not any(a.lower() == '*' or a.lower().startswith('iam:') for a in L(s.get('NotAction')))
+    return False
+def admin_doc(d): return any(admin_stmt(s) for s in stmts(d))
 by_id = {r['id']: r for r in sim.values()}; by_arn = sim
 expected = set()
 for r in sim.values():
