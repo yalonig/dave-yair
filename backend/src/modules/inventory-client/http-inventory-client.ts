@@ -8,7 +8,7 @@ import {
   InventoryResponseError,
   RetriesExhaustedError,
 } from './inventory.errors';
-import { Catalog, CatalogSchema, Page, PageSchema, Resource, ResourceSchema, ScanSlice } from './inventory.types';
+import { Page, PageSchema, Resource, ResourceSchema, ScanSlice } from './inventory.types';
 import { Clock, RequestLimiter, realClock } from './request-limiter';
 
 export interface HttpInventoryClientOptions {
@@ -71,11 +71,6 @@ export class HttpInventoryClient implements InventoryClient {
     this.maxRetryAfterMs = (opts.maxRetryAfterSeconds ?? 120) * 1000;
     this.backoffBaseMs = opts.backoffBaseMs ?? 250;
     this.backoffCapMs = opts.backoffCapMs ?? 8_000;
-  }
-
-  async catalog(): Promise<Catalog> {
-    const res = await this.request('/v1/catalog');
-    return this.parse(CatalogSchema, okBody(res), '/v1/catalog');
   }
 
   async listPage(slice: ScanSlice, cursor: string | null): Promise<Page> {
@@ -166,7 +161,7 @@ export class HttpInventoryClient implements InventoryClient {
 }
 
 function okBody(res: Outcome): unknown {
-  // Only `get` may see a 404; for list/catalog it means a wrong URL.
+  // Only `get` may see a 404; for a list call it means a wrong URL.
   if (res.kind === 'not-found') throw new InventoryRequestError('unexpected 404', 404);
   return res.body;
 }

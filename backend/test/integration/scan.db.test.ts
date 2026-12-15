@@ -4,21 +4,14 @@ import { AppConfig } from '../../src/config/config';
 import { DbService } from '../../src/db/db.service';
 import { Reconciler } from '../../src/modules/discovery/reconciler';
 import { ScanPartJob, ScanService } from '../../src/modules/discovery/scan.service';
-import { RetriesExhaustedError } from '../../src/modules/inventory-client/inventory.errors';
+import { InventoryRequestError, RetriesExhaustedError } from '../../src/modules/inventory-client/inventory.errors';
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
 import { Q } from '../../src/queue/queues';
 import { FakeInventoryClient } from '../fakes/fake-inventory-client';
-import { RecordingQueue, res } from '../support/fixtures';
+import { RecordingQueue, res, simAccount } from '../support/fixtures';
 import { freshTestDb, testDbUrl } from '../support/test-db';
 
-const catalog = {
-  regions: ['us-east-1', 'eu-west-1'],
-  resourceTypes: [
-    { type: 'ec2:vpc', scope: 'regional' as const },
-    { type: 'ec2:volume', scope: 'regional' as const },
-    { type: 's3:bucket', scope: 'global' as const },
-  ],
-};
+const catalog = simAccount(['us-east-1', 'eu-west-1']);
 
 describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () => {
   let pool: Pool;
@@ -44,7 +37,7 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
       res('s3:bucket', 'logs', 'global'),
     );
     queue = new RecordingQueue();
-    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: ['us-east-1'], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
+    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: catalog.regions, SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
   });
   afterAll(async () => {
     await db?.onModuleDestroy();
@@ -65,18 +58,20 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
 
   it('a full scan reads every slice, page by page, and closes as complete', async () => {
     const { id, parts, finalizes, summary } = await runScan();
-    expect(parts).toHaveLength(5); // vpc x2 regions, volume x2 regions, bucket once
+    // Every registry type: 11 regional x 2 regions + 4 global, from the registry and config alone.
+    expect(parts).toHaveLength(26);
     expect(finalizes).toHaveLength(1); // exactly one, even though parts finished concurrently
     expect(summary?.status).toBe('complete');
-    expect(await partsOf(id!)).toEqual([
+    expect(summary?.notOffered.sort()).toEqual(['ec2:snapshot/eu-west-1', 'ec2:snapshot/us-east-1']);
+    expect((await partsOf(id!)).filter((p) => p.resource_count > 0)).toEqual([
       { slice: 'ec2:volume/eu-west-1', status: 'succeeded', pages: 1, resource_count: 1, error: null },
       { slice: 'ec2:volume/us-east-1', status: 'succeeded', pages: 1, resource_count: 1, error: null },
       { slice: 'ec2:vpc/eu-west-1', status: 'succeeded', pages: 1, resource_count: 1, error: null },
       { slice: 'ec2:vpc/us-east-1', status: 'succeeded', pages: 2, resource_count: 3, error: null },
       { slice: 's3:bucket/global', status: 'succeeded', pages: 1, resource_count: 1, error: null },
     ]);
-    const job = (await pool.query('SELECT status, parts_total, parts_ok, parts_failed, slice_source, finished_at FROM scan_jobs WHERE id = $1', [id])).rows[0];
-    expect(job).toMatchObject({ status: 'complete', parts_total: 5, parts_ok: 5, parts_failed: 0, slice_source: 'catalog' });
+    const job = (await pool.query('SELECT status, parts_total, parts_ok, parts_failed, finished_at FROM scan_jobs WHERE id = $1', [id])).rows[0];
+    expect(job).toMatchObject({ status: 'complete', parts_total: 26, parts_ok: 24, parts_failed: 0 });
     expect(job.finished_at).not.toBeNull();
     expect((await pool.query('SELECT count(*)::int AS n FROM resources WHERE last_seen_scan_job_id = $1', [id])).rows[0].n).toBe(7);
   });
@@ -88,26 +83,40 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
     expect(summary?.status).toBe('partial');
     expect(summary?.unreadable.map((u) => `${u.slice}:${u.status}`).sort()).toEqual(['ec2:volume/us-east-1:denied', 'ec2:vpc/eu-west-1:failed']);
     const parts = await partsOf(id!);
-    expect(parts.filter((p) => p.status === 'succeeded')).toHaveLength(3);
+    expect(parts.filter((p) => p.status === 'succeeded')).toHaveLength(22); // 26 - 2 unreadable - 2 snapshot not offered
     expect(parts.find((p) => p.slice === 'ec2:vpc/eu-west-1')?.error).toContain('RetriesExhaustedError');
     // Everything readable was still stored.
     expect((await pool.query('SELECT count(*)::int AS n FROM resources')).rows[0].n).toBe(5);
   });
 
-  it('types the account offers but we do not support are recorded, not scanned', async () => {
-    fake = new FakeInventoryClient({ ...catalog, resourceTypes: [...catalog.resourceTypes, { type: 'dynamodb:table', scope: 'regional' }] });
-    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
-    const { id, parts } = await runScan();
-    expect(parts.some((p) => p.type === 'dynamodb:table')).toBe(false);
-    expect((await pool.query('SELECT unsupported_types FROM scan_jobs WHERE id = $1', [id])).rows[0].unsupported_types).toEqual(['dynamodb:table']);
+  it('an optional type the account does not offer is skipped (400), and the scan is still complete', async () => {
+    const { id, summary } = await runScan();
+    expect(summary?.status).toBe('complete');
+    const snap = (await partsOf(id!)).filter((p) => p.slice.startsWith('ec2:snapshot/'));
+    expect(snap.map((p) => p.status)).toEqual(['not-offered', 'not-offered']);
+    expect(snap[0].error).toContain('ValidationError');
   });
 
-  it('without a catalog it scans the registry in the configured regions', async () => {
-    fake.catalogFailure = new RetriesExhaustedError('catalog down', 6, 'status 503');
-    const id = await scans.start({ trigger: 'startup' });
+  it('where the account offers it, the optional type is scanned like any other', async () => {
+    fake = new FakeInventoryClient(simAccount(catalog.regions, { snapshots: true }), 2).put(res('ec2:snapshot', 'snap-1', 'eu-west-1'));
+    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: catalog.regions, SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
+    const { id, summary } = await runScan();
+    expect(summary).toMatchObject({ status: 'complete', notOffered: [] });
+    expect((await partsOf(id!)).find((p) => p.slice === 'ec2:snapshot/eu-west-1')).toMatchObject({ status: 'succeeded', resource_count: 1 });
+  });
+
+  it('a 400 for a type every account has is a real failure: the scan is partial', async () => {
+    fake.failSlice('ec2:vpc', 'us-east-1', new InventoryRequestError('bad request', 400, 'ValidationError'));
+    const { summary } = await runScan();
+    expect(summary?.status).toBe('partial');
+    expect(summary?.unreadable.map((u) => `${u.slice}:${u.status}`)).toEqual(['ec2:vpc/us-east-1:failed']);
+  });
+
+  it('scans every registry type in the configured regions, global types once', async () => {
+    await scans.start({ trigger: 'startup' });
     const parts = queue.take(Q.scanPart) as ScanPartJob[];
-    expect((await pool.query('SELECT slice_source FROM scan_jobs WHERE id = $1', [id])).rows[0].slice_source).toBe('registry-fallback');
-    expect(new Set(parts.filter((p) => p.region !== 'global').map((p) => p.region))).toEqual(new Set(['us-east-1']));
+    expect(new Set(parts.filter((p) => p.region !== 'global').map((p) => p.region))).toEqual(new Set(catalog.regions));
+    expect(parts.filter((p) => p.region === 'global').map((p) => p.type).sort()).toEqual(['iam:instance-profile', 'iam:policy', 'iam:role', 's3:bucket']);
   });
 
   it('does not start a second scan while one is running', async () => {
@@ -125,7 +134,7 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
     const row = (await pool.query('SELECT status, error FROM scan_jobs WHERE id = $1', [old])).rows[0];
     expect(row.status).toBe('failed');
     expect(row.error).toContain('abandoned');
-    expect((await pool.query("SELECT count(*)::int AS n FROM scan_job_parts WHERE scan_job_id = $1 AND status = 'failed'", [old])).rows[0].n).toBe(5);
+    expect((await pool.query("SELECT count(*)::int AS n FROM scan_job_parts WHERE scan_job_id = $1 AND status = 'failed'", [old])).rows[0].n).toBe(26);
   });
 
   // REVIEW: a worker killed mid-scan used to block every new scan for 15 minutes.
@@ -176,7 +185,7 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
       return fake.listPage(slice, cursor);
     };
     scans = new ScanService(db, queue, slow, new ResourceStore(), new Reconciler(new ResourceStore()),
-      { INVENTORY_REGIONS: ['us-east-1'], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 6 }); // beat every 1 s
+      { INVENTORY_REGIONS: catalog.regions, SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 6 }); // beat every 1 s
     const id = (await scans.start({ trigger: 'startup' }))!;
     const [p] = queue.take(Q.scanPart) as ScanPartJob[];
     const running = scans.runPart(p);

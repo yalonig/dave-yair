@@ -150,4 +150,19 @@ ALTER TABLE resources ADD COLUMN absent_as_of TIMESTAMPTZ;
 ALTER TABLE scan_job_parts ADD COLUMN heartbeat_at TIMESTAMPTZ;
 `,
   },
+  {
+    id: '003_registry_planned_scans',
+    sql: `
+-- Scans are planned from our type registry and the configured regions, using
+-- only the documented API, so how a scan chose its slices is no longer recorded.
+ALTER TABLE scan_jobs DROP COLUMN slice_source;
+ALTER TABLE scan_jobs DROP COLUMN unsupported_types;
+
+-- 'not-offered': an optional type (e.g. ec2:snapshot) the account does not have,
+-- rejected by the API with a 400. Skipped without making the scan partial.
+ALTER TABLE scan_job_parts DROP CONSTRAINT scan_job_parts_status_check;
+ALTER TABLE scan_job_parts ADD CONSTRAINT scan_job_parts_status_check
+  CHECK (status IN ('pending', 'running', 'succeeded', 'denied', 'failed', 'not-offered'));
+`,
+  },
 ];

@@ -1,4 +1,6 @@
 import { Resource } from '../../src/modules/inventory-client/inventory.types';
+import { RESOURCE_TYPES } from '../../src/modules/resource-types/registry';
+import type { FakeAccount } from '../fakes/fake-inventory-client';
 
 /** Minimal valid resources for tests. Attributes default to empty. */
 export function res(type: string, id: string, region: string, attributes: Record<string, unknown> = {}, version = 1): Resource {
@@ -8,6 +10,20 @@ export function res(type: string, id: string, region: string, attributes: Record
       ? `arn:aws:${service}::123456789012:${type.split(':')[1]}/${id}`
       : `arn:aws:${service}:${region}:123456789012:${type.split(':')[1]}/${id}`;
   return { arn, id, type, region, accountId: '123456789012', tags: {}, version, lastModified: '2026-01-01T00:00:00.000Z', attributes };
+}
+
+/**
+ * An account shaped like the simulator's: every documented type in the given
+ * regions. Optional types (ec2:snapshot) only with `snapshots`, as the sim
+ * offers them only when SIM_ENABLE_SNAPSHOTS is on.
+ */
+export function simAccount(regions: string[], opts: { snapshots?: boolean } = {}): FakeAccount {
+  return {
+    regions,
+    resourceTypes: [...RESOURCE_TYPES.values()]
+      .filter((d) => !d.optional || opts.snapshots)
+      .map((d) => ({ type: d.type, scope: d.scope })),
+  };
 }
 
 /** A queue stand-in that records what was sent, so tests can run the jobs themselves. */

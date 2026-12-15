@@ -5,11 +5,11 @@ import { DbService, Sql } from '../../db/db.service';
 import { QueueService } from '../../queue/queue.service';
 import { Q } from '../../queue/queues';
 import { INVENTORY_CLIENT, InventoryClient } from '../inventory-client/inventory-client';
-import { AccessDeniedError, InventoryError } from '../inventory-client/inventory.errors';
-import { Catalog, ScanSlice } from '../inventory-client/inventory.types';
+import { AccessDeniedError, InventoryError, InventoryRequestError } from '../inventory-client/inventory.errors';
+import { ScanSlice } from '../inventory-client/inventory.types';
 import { listSlice } from '../inventory-client/list-slice';
 import { ResourceStore } from '../inventory-store/resource-store';
-import { RESOURCE_TYPES } from '../resource-types/registry';
+import { RESOURCE_TYPES, resourceType } from '../resource-types/registry';
 import { Deletion, Reconciler } from './reconciler';
 import { planScan, sliceLabel } from './scan-planner';
 
@@ -29,7 +29,8 @@ export interface ScanFinalizeJob {
   scanJobId: number;
 }
 
-export type PartStatus = 'succeeded' | 'denied' | 'failed';
+/** not-offered: an optional type the account does not have (the API rejected it). Not a failure. */
+export type PartStatus = 'succeeded' | 'denied' | 'failed' | 'not-offered';
 
 export interface ScanSummary {
   scanJobId: number;
@@ -37,6 +38,8 @@ export interface ScanSummary {
   startedAt: Date;
   partsOk: number;
   unreadable: { slice: string; status: PartStatus; error: string | null }[];
+  /** Optional types this account does not offer: skipped, not a failure. */
+  notOffered: string[];
   deletions: Deletion[];
 }
 
@@ -46,7 +49,8 @@ const SCAN_START_LOCK_KEY = 74_210_003;
 /**
  * A full scan is a scan_jobs row plus one scan_job_parts row per (type, region).
  * Each part runs as its own queue job, so parts run in parallel, one failing
- * part does not stop the others, and a crashed worker's part is retried.
+ * part does not stop the others, and a dead worker's part is reclaimed
+ * (heartbeats, see reclaimDeadParts).
  * The last part to finish enqueues the finalize job.
  */
 @Injectable()
@@ -65,13 +69,7 @@ export class ScanService {
     await this.reclaimDeadParts();
     await this.abandonStaleScans();
 
-    let catalog: Catalog | null = null;
-    try {
-      catalog = await this.client.catalog();
-    } catch (err) {
-      log.warn({ err: describe(err) }, 'catalog unavailable, scanning every supported type in the configured regions');
-    }
-    const plan = planScan(RESOURCE_TYPES, catalog, this.config.INVENTORY_REGIONS);
+    const slices = planScan(RESOURCE_TYPES, this.config.INVENTORY_REGIONS);
 
     const scanJobId = await this.db.tx(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock($1)', [SCAN_START_LOCK_KEY]);
@@ -81,28 +79,22 @@ export class ScanService {
         return null;
       }
       const { rows } = await tx.query<{ id: number }>(
-        `INSERT INTO scan_jobs (trigger, parts_total, slice_source, unsupported_types)
-         VALUES ($1, $2, $3, $4) RETURNING id`,
-        [job.trigger, plan.slices.length, plan.source, plan.unsupportedTypes],
+        'INSERT INTO scan_jobs (trigger, parts_total) VALUES ($1, $2) RETURNING id',
+        [job.trigger, slices.length],
       );
       const id = rows[0].id;
       await tx.query(
         `INSERT INTO scan_job_parts (scan_job_id, resource_type, region)
          SELECT $1, t, r FROM unnest($2::text[], $3::text[]) AS p(t, r)`,
-        [id, plan.slices.map((s) => s.type), plan.slices.map((s) => s.region ?? 'global')],
+        [id, slices.map((s) => s.type), slices.map((s) => s.region ?? 'global')],
       );
-      for (const s of plan.slices) {
+      for (const s of slices) {
         await this.queue.send<ScanPartJob>(Q.scanPart, { scanJobId: id, type: s.type, region: s.region ?? 'global' }, { tx });
       }
       return id;
     });
 
-    if (scanJobId !== null) {
-      if (plan.unsupportedTypes.length) {
-        log.warn({ scanJobId, unsupportedTypes: plan.unsupportedTypes }, 'account offers resource types we do not support yet: not scanned');
-      }
-      log.info({ scanJobId, trigger: job.trigger, parts: plan.slices.length, sliceSource: plan.source }, 'scan started');
-    }
+    if (scanJobId !== null) log.info({ scanJobId, trigger: job.trigger, parts: slices.length }, 'scan started');
     return scanJobId;
   }
 
@@ -162,6 +154,10 @@ export class ScanService {
       if (err instanceof AccessDeniedError) {
         status = 'denied';
         error = `AccessDenied: ${err.message}`;
+      } else if (err instanceof InventoryRequestError && err.status === 400 && totals.pages === 0 && resourceType(type)?.optional) {
+        // The API rejected the type itself: this account does not offer it.
+        status = 'not-offered';
+        error = `${err.code ?? 'rejected'}: ${err.message}`;
       } else if (err instanceof InventoryError) {
         status = 'failed';
         error = `${err.name}: ${err.message}`;
@@ -178,6 +174,7 @@ export class ScanService {
     }
     const fields = { scanJobId, slice: label, ...totals };
     if (status === 'succeeded') log.info(fields, 'scan part succeeded');
+    else if (status === 'not-offered') log.info(fields, 'scan part skipped: the account does not offer this resource type');
     else if (status === 'denied') log.warn({ ...fields, error }, 'scan part unreadable (access denied), skipped');
     else log.error({ ...fields, error }, 'scan part failed after retries');
   }
@@ -202,8 +199,10 @@ export class ScanService {
       if (parts.rows.some((p) => p.status === 'pending' || p.status === 'running')) return null;
 
       const ok = parts.rows.filter((p) => p.status === 'succeeded').length;
+      const notOffered = parts.rows.filter((p) => p.status === 'not-offered').map((p) => `${p.resource_type}/${p.region}`);
+      // Complete = every slice the account has was read. A type it does not offer is not a gap.
       const unreadable = parts.rows
-        .filter((p) => p.status !== 'succeeded')
+        .filter((p) => p.status === 'denied' || p.status === 'failed')
         .map((p) => ({ slice: `${p.resource_type}/${p.region}`, status: p.status as PartStatus, error: p.error }));
       const status = unreadable.length === 0 ? 'complete' : 'partial';
       const startedAt = rows[0].started_at;
@@ -216,7 +215,7 @@ export class ScanService {
       );
       // Partial scans still updated resources: re-evaluate findings either way.
       await this.queue.send(Q.findingsEvaluate, { trigger: `scan ${job.scanJobId} ${status}` }, { tx });
-      return { scanJobId: job.scanJobId, status, startedAt, partsOk: ok, unreadable, deletions } satisfies ScanSummary;
+      return { scanJobId: job.scanJobId, status, startedAt, partsOk: ok, unreadable, notOffered, deletions } satisfies ScanSummary;
     });
     if (!summary) return null;
 
@@ -232,7 +231,8 @@ export class ScanService {
     }
     log.info(
       { scanJobId: summary.scanJobId, status: summary.status, durationMs: Date.now() - summary.startedAt.getTime(),
-        partsOk: summary.partsOk, partsUnreadable: summary.unreadable.length, unreadable: summary.unreadable, deleted: summary.deletions.length },
+        partsOk: summary.partsOk, partsUnreadable: summary.unreadable.length, unreadable: summary.unreadable,
+        ...(summary.notOffered.length ? { notOffered: summary.notOffered } : {}), deleted: summary.deletions.length },
       'scan finished',
     );
     return summary;

@@ -1,4 +1,4 @@
-import { Catalog, Page, Resource, ScanSlice } from './inventory.types';
+import { Page, Resource, ScanSlice } from './inventory.types';
 
 /**
  * The only way the rest of the system talks to the inventory API. Scans,
@@ -6,9 +6,6 @@ import { Catalog, Page, Resource, ScanSlice } from './inventory.types';
  * real client can be swapped for a fake.
  */
 export interface InventoryClient {
-  /** Regions and resource types the account offers. */
-  catalog(): Promise<Catalog>;
-
   /** One page of a slice. `cursor` null = first page. */
   listPage(slice: ScanSlice, cursor: string | null): Promise<Page>;
 

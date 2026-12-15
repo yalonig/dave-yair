@@ -11,7 +11,7 @@ const schema = z.object({
   BACKEND_PORT: z.coerce.number().int().positive().default(3000),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error']).default('info'),
 
-  /** Regions to scan when the inventory catalog cannot be read. */
+  /** Regions to scan (the account's three, per the inventory API's README). */
   INVENTORY_REGIONS: z
     .string()
     .default('us-east-1,eu-west-1,ap-southeast-2')

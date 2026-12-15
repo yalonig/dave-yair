@@ -11,6 +11,11 @@ import { Detector, DetectedProblem } from '../detector';
  * Not consulted: MapPublicIpOnLaunch (it assigns IPs, it does not route),
  * NAT gateway routes (outbound only), and of course names and tags.
  * Terminated instances are skipped.
+ *
+ * The verdict rests on other resources: the subnet and the VPC's route tables
+ * (all of them, since associations decide which one governs). If any of those
+ * is a stale copy (its slice became unreadable after we read it), the instance
+ * is undetermined: an open finding stays as it is and none is opened on old data.
  */
 export const instanceInPublicSubnet: Detector = {
   kind: 'ec2-instance-in-public-subnet',
@@ -34,6 +39,10 @@ export const instanceInPublicSubnet: Detector = {
       const governing = vpcId ? governingTable(tables.get(vpcId) ?? [], subnetId) : undefined;
       if (!subnet || !governing) {
         undetermined.push(instance.arn); // cannot see the subnet or its routing: no verdict
+        continue;
+      }
+      if (model.isStale(subnet) || (tables.get(vpcId!) ?? []).some((t) => model.isStale(t))) {
+        undetermined.push(instance.arn); // its routing may have changed since we lost access
         continue;
       }
       const route = internetRoute(governing.table);

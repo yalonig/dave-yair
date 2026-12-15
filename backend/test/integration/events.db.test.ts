@@ -9,17 +9,10 @@ import { RetriesExhaustedError } from '../../src/modules/inventory-client/invent
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
 import { Q } from '../../src/queue/queues';
 import { FakeInventoryClient } from '../fakes/fake-inventory-client';
-import { RecordingQueue, res } from '../support/fixtures';
+import { RecordingQueue, res, simAccount } from '../support/fixtures';
 import { freshTestDb, testDbUrl } from '../support/test-db';
 
-const catalog = {
-  regions: ['us-east-1'],
-  resourceTypes: [
-    { type: 'ec2:instance', scope: 'regional' as const },
-    { type: 'iam:role', scope: 'global' as const },
-    { type: 's3:bucket', scope: 'global' as const },
-  ],
-};
+const catalog = simAccount(['us-east-1']);
 
 let n = 0;
 function evt(type: string, r: { arn: string; type: string; region: string }, version: number, extra: Partial<InventoryEvent> = {}): InventoryEvent {

@@ -1,6 +1,12 @@
 import { InventoryClient } from '../../src/modules/inventory-client/inventory-client';
-import { AccessDeniedError, InvalidCursorError } from '../../src/modules/inventory-client/inventory.errors';
-import { Catalog, Page, Resource, ScanSlice } from '../../src/modules/inventory-client/inventory.types';
+import { AccessDeniedError, InvalidCursorError, InventoryRequestError } from '../../src/modules/inventory-client/inventory.errors';
+import { Page, Resource, ScanSlice } from '../../src/modules/inventory-client/inventory.types';
+
+/** What the fake account offers. Like the real API, a type it does not offer is rejected with a 400. */
+export interface FakeAccount {
+  regions: string[];
+  resourceTypes: { type: string; scope: 'global' | 'regional' }[];
+}
 
 /**
  * In-memory InventoryClient for tests of scans, events and findings.
@@ -15,11 +21,8 @@ export class FakeInventoryClient implements InventoryClient {
   readonly calls: { method: string; arg: string }[] = [];
   /** Errors thrown on every listPage call for one slice ('type|region' or 'type|global'). */
   readonly sliceFailures = new Map<string, Error>();
-  /** Thrown by catalog() when set. */
-  catalogFailure: Error | null = null;
-
   constructor(
-    private readonly catalogValue: Catalog,
+    private readonly account: FakeAccount,
     private readonly pageSize = 2,
   ) {}
 
@@ -43,16 +46,13 @@ export class FakeInventoryClient implements InventoryClient {
     return this;
   }
 
-  async catalog(): Promise<Catalog> {
-    this.calls.push({ method: 'catalog', arg: '' });
-    if (this.catalogFailure) throw this.catalogFailure;
-    return structuredClone(this.catalogValue);
-  }
-
   async listPage(slice: ScanSlice, cursor: string | null): Promise<Page> {
     this.calls.push({ method: 'listPage', arg: `${key(slice)}@${cursor ?? 'start'}` });
     const failure = this.listFailures.shift() ?? this.sliceFailures.get(key(slice));
     if (failure) throw failure;
+    if (!this.account.resourceTypes.some((t) => t.type === slice.type)) {
+      throw new InventoryRequestError(`type is required and must be one of: ${this.account.resourceTypes.map((t) => t.type).join(', ')}`, 400, 'ValidationError');
+    }
     if (this.denied.has(key(slice))) throw new AccessDeniedError(`denied ${key(slice)}`, 403, 'AccessDenied');
 
     const all = [...this.resources.values()]
@@ -80,7 +80,7 @@ export class FakeInventoryClient implements InventoryClient {
     this.calls.push({ method: 'get', arg: arn });
     const r = this.resources.get(arn);
     if (!r) return null;
-    const scope = this.catalogValue.resourceTypes.find((t) => t.type === r.type)?.scope;
+    const scope = this.account.resourceTypes.find((t) => t.type === r.type)?.scope;
     if (this.denied.has(key({ type: r.type, region: scope === 'global' ? null : r.region }))) {
       throw new AccessDeniedError(`denied ${r.type}`, 403, 'AccessDenied');
     }

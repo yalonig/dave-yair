@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { InvalidCursorError, RetriesExhaustedError } from '../../src/modules/inventory-client/inventory.errors';
 import { Resource } from '../../src/modules/inventory-client/inventory.types';
 import { listSlice } from '../../src/modules/inventory-client/list-slice';
+import { simAccount } from '../support/fixtures';
 import { FakeInventoryClient } from '../fakes/fake-inventory-client';
 
-const catalog = { regions: ['us-east-1'], resourceTypes: [{ type: 'ec2:vpc', scope: 'regional' as const }] };
+const catalog = simAccount(['us-east-1']);
 const vpc = (n: number): Resource => ({
   arn: `arn:aws:ec2:us-east-1:123456789012:vpc/vpc-${n}`,
   id: `vpc-${n}`,

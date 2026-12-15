@@ -98,7 +98,7 @@ describe('HttpInventoryClient: retry policy', () => {
   it('gives up on 429 after its own budget', async () => {
     const steps = Array.from({ length: 4 }, () => json(429, {}, { 'retry-after': '1' }));
     const { c } = client(steps, { maxThrottles: 3 });
-    await expect(c.catalog()).rejects.toBeInstanceOf(RetriesExhaustedError);
+    await expect(c.listPage({ type: 'ec2:vpc', region: 'us-east-1' }, null)).rejects.toBeInstanceOf(RetriesExhaustedError);
   });
 
   it('retries 5xx, timeouts and network errors with growing backoff, then succeeds', async () => {
@@ -118,7 +118,7 @@ describe('HttpInventoryClient: retry policy', () => {
 
   it('raises RetriesExhaustedError after maxAttempts transient failures', async () => {
     const { c, urls } = client([json(500, {}), json(502, {}), json(504, {})], { maxAttempts: 3 });
-    const err = await c.catalog().catch((e) => e);
+    const err = await c.listPage({ type: 'ec2:vpc', region: 'us-east-1' }, null).catch((e) => e);
     expect(err).toBeInstanceOf(RetriesExhaustedError);
     expect(err.lastFailure).toBe('status 504');
     expect(urls).toHaveLength(3);

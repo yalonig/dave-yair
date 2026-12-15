@@ -22,7 +22,7 @@ const log = createLogger('webhook');
 @Controller('webhooks')
 export class WebhookController {
   constructor(
-    private readonly intake: EventIntakeService,
+    @Inject(EventIntakeService) private readonly intake: EventIntakeService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 

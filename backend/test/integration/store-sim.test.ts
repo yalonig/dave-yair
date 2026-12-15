@@ -5,6 +5,7 @@ import { AccessDeniedError } from '../../src/modules/inventory-client/inventory.
 import { listSlice } from '../../src/modules/inventory-client/list-slice';
 import { RequestLimiter } from '../../src/modules/inventory-client/request-limiter';
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
+import { planScan } from '../../src/modules/discovery/scan-planner';
 import { RESOURCE_TYPES } from '../../src/modules/resource-types/registry';
 import { freshTestDb, testDbUrl } from '../support/test-db';
 
@@ -14,6 +15,8 @@ import { freshTestDb, testDbUrl } from '../support/test-db';
  * at a resource we hold. Needs INVENTORY_API_URL and TEST_DATABASE_URL.
  */
 const url = process.env.INVENTORY_API_URL;
+const REGIONS = ['us-east-1', 'eu-west-1', 'ap-southeast-2']; // the account's regions, per the sim's README
+
 
 describe.skipIf(!url || !testDbUrl)('real account into the store', () => {
   let pool: Pool;
@@ -24,20 +27,18 @@ describe.skipIf(!url || !testDbUrl)('real account into the store', () => {
     await pool.query("INSERT INTO scan_jobs (id, trigger) VALUES (1, 'test')");
     const client = new HttpInventoryClient({ baseUrl: url!, pageSize: 100, timeoutMs: 10_000, maxAttempts: 6 }, { limiter: new RequestLimiter(4, 8) });
     const store = new ResourceStore();
-    const catalog = await client.catalog();
     let read = 0;
-    for (const t of catalog.resourceTypes.filter((t) => RESOURCE_TYPES.has(t.type))) {
-      for (const region of t.scope === 'global' ? [null] : catalog.regions) {
-        try {
-          for await (const page of listSlice(client, { type: t.type, region })) {
-            for (const r of page.resources) {
-              await store.upsert(pool, r, { kind: 'scan', scanJobId: 1, at: new Date() });
-              read++;
-            }
+    // Documented types only: the sim offers the optional ones (ec2:snapshot) only behind a setting.
+    for (const slice of planScan(new Map([...RESOURCE_TYPES].filter(([, d]) => !d.optional)), REGIONS)) {
+      try {
+        for await (const page of listSlice(client, slice)) {
+          for (const r of page.resources) {
+            await store.upsert(pool, r, { kind: 'scan', scanJobId: 1, at: new Date() });
+            read++;
           }
-        } catch (err) {
-          if (!(err instanceof AccessDeniedError)) throw err;
         }
+      } catch (err) {
+        if (!(err instanceof AccessDeniedError)) throw err;
       }
     }
     const { rows: [stats] } = await pool.query(`

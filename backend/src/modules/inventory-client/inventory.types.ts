@@ -24,12 +24,6 @@ export const PageSchema = z.object({
 });
 export type Page = z.infer<typeof PageSchema>;
 
-export const CatalogSchema = z.object({
-  regions: z.array(z.string().min(1)).min(1),
-  resourceTypes: z.array(z.object({ type: z.string().min(1), scope: z.enum(['global', 'regional']) })),
-});
-export type Catalog = z.infer<typeof CatalogSchema>;
-
 /** One slice of a full scan. Global types have region null. */
 export interface ScanSlice {
   type: string;

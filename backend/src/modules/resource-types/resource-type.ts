@@ -9,6 +9,13 @@ export interface ResourceTypeDefinition {
   type: string;
   /** Global types are listed once, without a region. */
   scope: 'global' | 'regional';
+  /**
+   * Not offered by every account (the API rejects the type with a 400 where it
+   * is not). A scan then records the slice as `not-offered`: skipped, without
+   * making the scan partial, and nothing of the type is deleted by absence.
+   * Leave unset for types every account has: a 400 for those is a real failure.
+   */
+  optional?: boolean;
   /** Links to other resources, read from the AWS-shaped attributes. */
   relationships(attributes: Attributes): Relationship[];
 }

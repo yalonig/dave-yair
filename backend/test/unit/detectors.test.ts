@@ -49,6 +49,14 @@ describe('public S3 bucket', () => {
     expect(flagged(publicS3Bucket, ip, org, tls)).toEqual([tls.arn]);
   });
 
+  it('REVIEW: Allow with NotPrincipal ("everyone except these") is public; Deny with it is not', () => {
+    const except = { Sid: 'AllButOne', Effect: 'Allow', NotPrincipal: { AWS: 'arn:aws:iam::123456789012:root' }, Action: 's3:GetObject', Resource: 'arn:aws:s3:::b/*' };
+    const allowExcept = bucket('allow-except', { Policy: policy(except) });
+    const denyExcept = bucket('deny-except', { Policy: policy({ ...except, Effect: 'Deny' }) });
+    const fencedExcept = bucket('fenced-except', { Policy: policy({ ...except, Condition: { StringEquals: { 'aws:SourceVpc': 'vpc-1' } } }) });
+    expect(flagged(publicS3Bucket, allowExcept, denyExcept, fencedExcept)).toEqual([allowExcept.arn]);
+  });
+
   it('REVIEW: a condition restricts only with FIXED values of a trusted key, as S3 defines "public"', () => {
     const cond = (name: string, Condition: object) => bucket(name, { Policy: policy({ ...allowAll, Condition }) });
     const cases: [string, object, boolean][] = [
@@ -68,6 +76,7 @@ describe('public S3 bucket', () => {
       ['org-not', { StringNotEquals: { 'aws:PrincipalOrgID': 'o-123' } }, true],
       ['org-var', { StringEquals: { 'aws:PrincipalOrgID': '${aws:PrincipalTag/org}' } }, true],
       ['org-any', { 'ForAnyValue:StringEquals': { 'aws:PrincipalOrgPaths': 'o-1/r-1/ou-1/' } }, false],
+      ['org-all', { 'ForAllValues:StringEquals': { 'aws:PrincipalOrgID': 'o-123' } }, true], // passes with no org at all
       ['ap-name-wild', { StringLike: { 's3:DataAccessPointArn': 'arn:aws:s3:us-west-2:123456789012:accesspoint/*' } }, false],
       ['ap-acct-wild', { StringLike: { 's3:DataAccessPointArn': 'arn:aws:s3:us-west-2:*:accesspoint/*' } }, true],
     ];
@@ -117,6 +126,17 @@ describe('IAM role with admin access', () => {
     const p = { ...res('iam:policy', 'ANPA9', 'global', { Document: JSON.stringify({ Statement: { Effect: 'Allow', Action: '*:*', Resource: ['*'] } }) }), arn: 'arn:aws:iam::123456789012:policy/god-mode' };
     const r = role('ops', attached(p.arn));
     expect(flagged(adminIamRole, r, p)).toEqual([r.arn]);
+  });
+
+  it('REVIEW: a stale copy of an attached customer policy makes the role undetermined; AWS AdministratorAccess stays known', () => {
+    const p = { ...res('iam:policy', 'ANPA9', 'global', { Document: { Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] } }), arn: 'arn:aws:iam::123456789012:policy/god-mode' };
+    const custom = role('ops', attached(p.arn));
+    const aws = role('ci', attached(admin.arn));
+    const stalePolicies = [{ type: 'iam:policy', region: 'global', since: new Date() }];
+    expect(adminIamRole.detect(modelOf([custom, aws, p, admin], stalePolicies))).toEqual({
+      problems: [expect.objectContaining({ arn: aws.arn })],
+      undetermined: [custom.arn],
+    });
   });
 
   it('broad but not admin (service wildcards) is not flagged; neither is a role NAMED admin', () => {
@@ -196,6 +216,21 @@ describe('EC2 instance in a public subnet', () => {
     const gone = instance('i-8', 'subnet-pub', { State: { Name: 'terminated' } });
     const result = instanceInPublicSubnet.detect(modelOf([unknown, gone, subnet('subnet-pub'), table('rtb', [{ SubnetId: 'subnet-pub' }], [toIgw])]));
     expect(result).toEqual({ problems: [], undetermined: [unknown.arn] });
+  });
+
+  // REVIEW: the freeze used to look only at the finding's own resource.
+  it('REVIEW: a stale route table or subnet (its slice unreadable since) makes the instance undetermined', () => {
+    const i = instance('i-9', 'subnet-pub');
+    const all = [i, subnet('subnet-pub'), table('rtb-pub', [{ SubnetId: 'subnet-pub' }], [toIgw])];
+    const lost = new Date();
+    // Route tables unreadable since `lost`; our copy (no newer write) predates it.
+    expect(instanceInPublicSubnet.detect(modelOf(all, [{ type: 'ec2:route-table', region: 'us-east-1', since: lost }])))
+      .toEqual({ problems: [], undetermined: [i.arn] });
+    expect(instanceInPublicSubnet.detect(modelOf(all, [{ type: 'ec2:subnet', region: 'us-east-1', since: lost }])))
+      .toEqual({ problems: [], undetermined: [i.arn] });
+    // Another region's tables being unreadable changes nothing here.
+    expect(flagged(instanceInPublicSubnet, ...all)).toEqual([i.arn]);
+    expect(instanceInPublicSubnet.detect(modelOf(all, [{ type: 'ec2:route-table', region: 'eu-west-1', since: lost }])).problems).toHaveLength(1);
   });
 });
 

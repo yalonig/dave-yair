@@ -3,14 +3,18 @@ import { HttpInventoryClient } from '../../src/modules/inventory-client/http-inv
 import { AccessDeniedError } from '../../src/modules/inventory-client/inventory.errors';
 import { listSlice } from '../../src/modules/inventory-client/list-slice';
 import { RequestLimiter } from '../../src/modules/inventory-client/request-limiter';
+import { planScan } from '../../src/modules/discovery/scan-planner';
+import { RESOURCE_TYPES } from '../../src/modules/resource-types/registry';
 
 /**
  * Runs against a real inventory-sim (INVENTORY_API_URL). Skipped otherwise.
- * Lists every slice of the catalog through the real chaos (429s, 5xx, latency)
+ * Lists every documented slice through the real chaos (429s, 5xx, latency)
  * and checks that everything readable is read, exactly once, and the denied
  * slice is reported as denied rather than failing the run.
  */
 const url = process.env.INVENTORY_API_URL;
+const REGIONS = ['us-east-1', 'eu-west-1', 'ap-southeast-2']; // the account's regions, per the sim's README
+
 
 describe.skipIf(!url)('inventory client against the real simulator', () => {
   it('reads the whole account through rate limits and server errors', async () => {
@@ -18,13 +22,12 @@ describe.skipIf(!url)('inventory client against the real simulator', () => {
       { baseUrl: url!, pageSize: 100, timeoutMs: 10_000, maxAttempts: 6 },
       { limiter: new RequestLimiter(Number(process.env.INVENTORY_CONCURRENCY ?? 4), Number(process.env.INVENTORY_RPS ?? 8)) },
     );
-    const catalog = await client.catalog();
+    // Documented types only: the sim offers the optional ones (ec2:snapshot) only behind a setting.
+    const documented = new Map([...RESOURCE_TYPES].filter(([, d]) => !d.optional));
     const seen = new Set<string>();
     const denied: string[] = [];
     // All slices in parallel, as a real scan runs them; the limiter is the only throttle.
-    const slices = catalog.resourceTypes.flatMap((t) =>
-      (t.scope === 'global' ? [null] : catalog.regions).map((region) => ({ type: t.type, region })),
-    );
+    const slices = planScan(documented, REGIONS);
     await Promise.all(
       slices.map(async (slice) => {
         try {

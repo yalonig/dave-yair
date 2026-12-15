@@ -9,17 +9,10 @@ import { ScanPartJob, ScanService } from '../../src/modules/discovery/scan.servi
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
 import { Q } from '../../src/queue/queues';
 import { FakeInventoryClient } from '../fakes/fake-inventory-client';
-import { RecordingQueue, res } from '../support/fixtures';
+import { RecordingQueue, res, simAccount } from '../support/fixtures';
 import { freshTestDb, testDbUrl } from '../support/test-db';
 
-const catalog = {
-  regions: ['us-east-1', 'eu-west-1'],
-  resourceTypes: [
-    { type: 'ec2:instance', scope: 'regional' as const },
-    { type: 'ec2:volume', scope: 'regional' as const },
-    { type: 's3:bucket', scope: 'global' as const },
-  ],
-};
+const catalog = simAccount(['us-east-1', 'eu-west-1']);
 // Buckets are global but report their own region, as in the real API.
 const bucketIn = (name: string, region: string) => ({ ...res('s3:bucket', name, 'global'), region });
 
@@ -46,7 +39,7 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
       bucketIn('logs', 'us-east-1'),
     );
     queue = new RecordingQueue();
-    scans = new ScanService(db, queue, fake, store, new Reconciler(store), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
+    scans = new ScanService(db, queue, fake, store, new Reconciler(store), { INVENTORY_REGIONS: catalog.regions, SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
   });
   afterAll(async () => {
     await db?.onModuleDestroy();
@@ -130,7 +123,7 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
 
   it('a type the scan did not cover is never deleted by absence', async () => {
     await scan();
-    // A snapshot stored earlier (e.g. by an event), but snapshots are not in this account's catalog.
+    // A snapshot stored earlier (e.g. by an event), but this account does not offer snapshots (400: not-offered).
     const snap = res('ec2:snapshot', 'snap-1', 'us-east-1');
     await store.upsert(pool, snap, { kind: 'event', eventId: 's', at: new Date(Date.now() - 60_000) });
     expect((await scan())?.deletions).toEqual([]);

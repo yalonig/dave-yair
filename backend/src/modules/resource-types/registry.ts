@@ -63,6 +63,7 @@ const definitions: ResourceTypeDefinition[] = [
     // Not in the brief's list: the worked example of adding a type.
     type: 'ec2:snapshot',
     scope: 'regional',
+    optional: true, // not in the documented type list; offered only by some accounts
     relationships: (a) => links(['snapshot-of-volume', a.VolumeId]),
   },
   {

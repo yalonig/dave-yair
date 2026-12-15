@@ -58,10 +58,16 @@ export const adminIamRole: Detector = {
   },
 };
 
+/**
+ * 'unknown' when we have no copy of the policy, or only a stale one (the policy
+ * slice became unreadable after we read it: it may have changed since).
+ * AWS's AdministratorAccess is known by its ARN either way.
+ */
 function policyIsAdmin(model: AccountModel, policyArn: string): boolean | 'unknown' {
+  if (policyArn === AWS_ADMIN_POLICY) return true;
   const policy = model.find(policyArn);
-  if (policy) return grantsFullAdmin(policy.attributes.Document);
-  return policyArn === AWS_ADMIN_POLICY ? true : 'unknown';
+  if (!policy || model.isStale(policy)) return 'unknown';
+  return grantsFullAdmin(policy.attributes.Document);
 }
 
 /** Everything that runs with this role's permissions. */

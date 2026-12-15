@@ -65,7 +65,8 @@ export function principalIsEveryone(principal: unknown): boolean {
  *    listed, so they never restrict to a trusted set;
  *  - ...IfExists operators pass when the key is absent (a request from the
  *    internet has no aws:SourceVpc), so they do not restrict either;
- *  - values must be fixed: "vpc-*" or "${aws:username}" restrict nothing.
+ *  - values must be fixed: "vpc-*" or "${aws:username}" restrict nothing;
+ *  - ForAllValues:... passes when the key is absent, so it restricts nothing.
  */
 const RESTRICTING_CONDITION_KEYS = new Set(
   [
@@ -91,7 +92,10 @@ export function conditionRestrictsCaller(condition: unknown): boolean {
   if (!condition || typeof condition !== 'object') return false;
   for (const [rawOperator, operands] of Object.entries(condition as Record<string, unknown>)) {
     if (!operands || typeof operands !== 'object') continue;
-    // "ForAnyValue:StringEquals" -> "StringEquals"
+    // ForAllValues:... is true when the request has no value for the key at all
+    // (an anonymous caller has no aws:PrincipalOrgID), so it never restricts the
+    // caller. ForAnyValue:... is false then, so it is judged like the plain operator.
+    if (/^ForAllValues:/i.test(rawOperator)) continue;
     const operator = rawOperator.split(':').pop() ?? rawOperator;
     if (/Not/.test(operator) || /IfExists$/.test(operator) || operator === 'Null') continue;
     for (const [key, value] of Object.entries(operands as Record<string, unknown>)) {
@@ -128,10 +132,14 @@ export function isNarrowCidr(value: string): boolean {
   return false; // broader than /8: public
 }
 
-/** Statements that grant something to anyone on the internet. */
+/**
+ * Statements that grant something to anyone on the internet: an Allow to "*",
+ * or an Allow with NotPrincipal ("everyone except these"), which includes
+ * anonymous callers. Either way, unless a condition restricts the caller.
+ */
 export function publicGrants(document: unknown): Statement[] {
   return statementsOf(document).filter(
-    (s) => isAllow(s) && principalIsEveryone(s.Principal) && !conditionRestrictsCaller(s.Condition),
+    (s) => isAllow(s) && (principalIsEveryone(s.Principal) || s.NotPrincipal !== undefined) && !conditionRestrictsCaller(s.Condition),
   );
 }
 
