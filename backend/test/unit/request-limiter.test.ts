@@ -20,6 +20,26 @@ describe('RequestLimiter', () => {
     expect(limiter.inFlight).toBe(0);
   });
 
+  it('REVIEW: a slot freed by release() goes to the waiter, not to a request arriving at that moment', async () => {
+    const limiter = new RequestLimiter(1, 10_000);
+    await limiter.acquire(); // A holds the only slot
+    let bRunning = false;
+    let cRunning = false;
+    const b = limiter.acquire().then(() => { bRunning = true; }); // B waits
+    await Promise.resolve();
+    limiter.release(); // A done: the slot is B's
+    const c = limiter.acquire().then(() => { cRunning = true; }); // C arrives in the same tick
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bRunning).toBe(true);
+    expect(cRunning).toBe(false); // the old code let C in too: two running with a limit of one
+    expect(limiter.inFlight).toBe(1);
+    limiter.release(); // B done: now C
+    await Promise.all([b, c]);
+    expect(cRunning).toBe(true);
+    limiter.release();
+    expect(limiter.inFlight).toBe(0);
+  });
+
   it('spaces requests to the configured rate', async () => {
     const limiter = new RequestLimiter(10, 20); // 20 rps, burst of 20
     const started = Date.now();

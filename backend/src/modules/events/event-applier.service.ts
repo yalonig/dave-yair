@@ -170,6 +170,8 @@ function fromUpsert(decision: UpsertDecision, stored: number | null): [EventOutc
       return ['stale', `stored version ${stored} is newer`, false];
     case 'deleted-newer':
       return ['stale', `resource was deleted at version ${stored}`, false];
+    case 'gone':
+      return ['stale', 'a complete scan that started after this event did not find the resource: already gone', false];
   }
 }
 

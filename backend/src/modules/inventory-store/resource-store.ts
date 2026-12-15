@@ -46,7 +46,9 @@ export class ResourceStore {
   async upsert(tx: Sql, resource: Resource, source: WriteSource): Promise<UpsertResult> {
     await lockArn(tx, resource.arn);
     const stored = await readState(tx, resource.arn);
-    const decision = decideUpsert(stored, resource.version, source.kind === 'event' ? source.asOf ?? null : null);
+    const asOf = source.kind === 'event' ? source.asOf ?? null : null;
+    const goneSince = !stored && asOf ? await lastCompleteScanOfSlice(tx, resource) : null;
+    const decision = decideUpsert(stored, resource.version, asOf, goneSince);
 
     if (decision === 'create' || decision === 'update') {
       await tx.query(
@@ -199,6 +201,17 @@ export interface StoredResource {
 
 async function lockArn(tx: Sql, arn: string) {
   await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [arn]);
+}
+
+/** Start of the latest complete scan that read this resource's (type, region) slice. */
+async function lastCompleteScanOfSlice(tx: Sql, resource: Resource): Promise<Date | null> {
+  const region = resourceType(resource.type)?.scope === 'global' ? 'global' : resource.region;
+  const { rows } = await tx.query<{ at: Date | null }>(
+    `SELECT max(s.started_at) AS at FROM scan_jobs s JOIN scan_job_parts p ON p.scan_job_id = s.id
+      WHERE s.status = 'complete' AND p.status = 'succeeded' AND p.resource_type = $1 AND p.region = $2`,
+    [resource.type, region],
+  );
+  return rows[0]?.at ?? null;
 }
 
 async function readState(tx: Sql, arn: string): Promise<StoredState | null> {

@@ -34,9 +34,12 @@ export class RequestLimiter {
 
   async acquire(): Promise<void> {
     if (this.active >= this.concurrency) {
+      // Wait for a slot to be handed over by release(): it stays counted in
+      // `active`, so a request arriving meanwhile cannot take it first.
       await new Promise<void>((resolve) => this.waiting.push(resolve));
+    } else {
+      this.active++;
     }
-    this.active++;
     for (;;) {
       const now = this.clock.now();
       if (now < this.pausedUntil) {
@@ -53,8 +56,9 @@ export class RequestLimiter {
   }
 
   release(): void {
-    this.active--;
-    this.waiting.shift()?.();
+    const next = this.waiting.shift();
+    if (next) next(); // hand the slot straight to the oldest waiter
+    else this.active--;
   }
 
   /** Hold every request (in flight or queued) until `ms` from now. */

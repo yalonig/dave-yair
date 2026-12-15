@@ -40,6 +40,17 @@ describe('decideUpsert', () => {
   });
 });
 
+describe('decideUpsert for a resource never stored (fuzz-found)', () => {
+  it.each([
+    ['no complete scan has read its slice: create', null, before, 'create'],
+    ['a complete scan read its slice AFTER the event happened, without it: gone', SCAN_START, before, 'gone'],
+    ['the event happened after that scan started: create (it is new)', SCAN_START, after, 'create'],
+    ['read of the present (no event time): always create', SCAN_START, null, 'create'],
+  ] as const)('%s', (_name, goneSince, asOf, expected) => {
+    expect(decideUpsert(null, 1, asOf, goneSince)).toBe(expected);
+  });
+});
+
 describe('decideDelete', () => {
   it.each([
     ['never seen: keep a tombstone', null, 3, 'tombstone'],

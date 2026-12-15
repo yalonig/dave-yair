@@ -195,6 +195,43 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
     expect(await resource(i2)).toMatchObject({ deleted: false });
   });
 
+  // Found by our own fuzz test: the sibling of the case above, for a resource we never stored.
+  it('FUZZ: a delayed create for a resource created and deleted between scans does not leave a ghost', async () => {
+    await scan();
+    const vol = res('ec2:volume', 'vol-short-lived', 'us-east-1');
+    const happened = new Date(Date.now() - 1000).toISOString(); // created, then deleted with no event
+    await new Promise((r) => setTimeout(r, 5));
+    let completeScanStart!: Date;
+    expect((await scan(async (startedAt) => { completeScanStart = startedAt; }))?.status).toBe('complete');
+
+    const applier = new EventApplierService(db, store, fake, queue);
+    const created = (occurredAt: string, id: string): InventoryEvent => ({
+      eventId: id, type: 'resource.created', occurredAt, arn: vol.arn, resourceType: vol.type,
+      region: vol.region, accountId: vol.accountId, version: 1, resource: vol,
+    });
+    const late = await applier.apply({ receivedAt: new Date().toISOString(), event: created(happened, 'late-create') });
+    expect(late?.outcome).toBe('stale');
+    expect(await resource(vol.arn)).toBeNull(); // no ghost
+
+    // A create that happened after that scan started is a genuinely new resource.
+    const fresh = await applier.apply({ receivedAt: new Date().toISOString(), event: created(new Date(completeScanStart.getTime() + 1000).toISOString(), 'new-create') });
+    expect(fresh?.outcome).toBe('applied');
+    expect(await resource(vol.arn)).toMatchObject({ deleted: false });
+  });
+
+  it('FUZZ: after only partial scans, the brief\'s rule holds: a delayed create is applied, not judged gone', async () => {
+    fake.deny('ec2:instance', 'eu-west-1');
+    await scan();
+    const vol = res('ec2:volume', 'vol-x', 'us-east-1');
+    const happened = new Date(Date.now() - 1000).toISOString();
+    expect((await scan())?.status).toBe('partial');
+    const applier = new EventApplierService(db, store, fake, queue);
+    const r = await applier.apply({ receivedAt: new Date().toISOString(), event: {
+      eventId: 'late-partial', type: 'resource.created', occurredAt: happened, arn: vol.arn, resourceType: vol.type,
+      region: vol.region, accountId: vol.accountId, version: 1, resource: vol } });
+    expect(r?.outcome).toBe('applied'); // a partial scan is no evidence of deletion
+  });
+
   it('a resource already deleted by an event is left alone', async () => {
     await scan();
     const i2 = arnOf('i-2');
