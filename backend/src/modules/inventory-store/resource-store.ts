@@ -4,10 +4,15 @@ import { Resource } from '../inventory-client/inventory.types';
 import { resourceType } from '../resource-types/registry';
 import { DeleteDecision, DeletionReason, StoredState, UpsertDecision, decideDelete, decideUpsert } from './write-decision';
 
-/** Where a write came from. Scans and events feed the same model. */
+/**
+ * Where a write came from. Scans and events feed the same model. `at` is when
+ * we applied it. For an event, `asOf` is when its data was true: the event's
+ * occurredAt for a resource carried in the webhook, null when the worker
+ * fetched the resource itself (a read of the present, like a scan).
+ */
 export type WriteSource =
   | { kind: 'scan'; scanJobId: number; at: Date }
-  | { kind: 'event'; eventId: string; at: Date };
+  | { kind: 'event'; eventId: string; at: Date; asOf?: Date | null };
 
 export interface DeletionRef {
   arn: string;
@@ -41,7 +46,7 @@ export class ResourceStore {
   async upsert(tx: Sql, resource: Resource, source: WriteSource): Promise<UpsertResult> {
     await lockArn(tx, resource.arn);
     const stored = await readState(tx, resource.arn);
-    const decision = decideUpsert(stored, resource.version);
+    const decision = decideUpsert(stored, resource.version, source.kind === 'event' ? source.asOf ?? null : null);
 
     if (decision === 'create' || decision === 'update') {
       await tx.query(
@@ -52,7 +57,7 @@ export class ResourceStore {
          ON CONFLICT (arn) DO UPDATE SET
            resource_id = EXCLUDED.resource_id, resource_type = EXCLUDED.resource_type,
            region = EXCLUDED.region, account_id = EXCLUDED.account_id, version = EXCLUDED.version,
-           deleted = false, deleted_at = NULL, deleted_reason = NULL,
+           deleted = false, deleted_at = NULL, deleted_reason = NULL, absent_as_of = NULL,
            tags = EXCLUDED.tags, attributes = EXCLUDED.attributes, last_modified = EXCLUDED.last_modified,
            last_seen_scan_job_id = COALESCE(EXCLUDED.last_seen_scan_job_id, resources.last_seen_scan_job_id),
            last_seen_at = COALESCE(EXCLUDED.last_seen_at, resources.last_seen_at),
@@ -94,7 +99,7 @@ export class ResourceStore {
       );
     } else if (decision === 'delete') {
       await tx.query(
-        `UPDATE resources SET deleted = true, version = $2, deleted_at = $3, deleted_reason = $4,
+        `UPDATE resources SET deleted = true, version = $2, deleted_at = $3, deleted_reason = $4, absent_as_of = NULL,
                 last_event_at = COALESCE($5, last_event_at), updated_at = now()
          WHERE arn = $1`,
         [ref.arn, ref.version, source.at, reason, source.kind === 'event' ? source.at : null],
@@ -111,13 +116,15 @@ export class ResourceStore {
    * Re-checks the conditions under the ARN lock, so an event that arrives while
    * reconciliation runs always wins: if anything touched the resource since the
    * scan started, it is not deleted. The version is kept (we never saw a
-   * deletion version), so the same version reappearing later revives it.
+   * deletion version), and the scan's start is recorded as absent_as_of: a
+   * later read of the present revives it, but a delayed event that happened
+   * before that scan started does not (see decideUpsert).
    */
   async markAbsent(tx: Sql, arn: string, scan: { scanJobId: number; startedAt: Date; at: Date }): Promise<AbsentResult | null> {
     await lockArn(tx, arn);
     const { rows } = await tx.query<AbsentResult>(
       `UPDATE resources
-          SET deleted = true, deleted_at = $4, deleted_reason = 'absent-from-scan', updated_at = now()
+          SET deleted = true, deleted_at = $4, deleted_reason = 'absent-from-scan', absent_as_of = $3, updated_at = now()
         WHERE arn = $1
           AND NOT deleted
           AND last_seen_scan_job_id IS DISTINCT FROM $2
@@ -195,12 +202,12 @@ async function lockArn(tx: Sql, arn: string) {
 }
 
 async function readState(tx: Sql, arn: string): Promise<StoredState | null> {
-  const { rows } = await tx.query<{ version: number; deleted: boolean; deleted_reason: DeletionReason | null }>(
-    'SELECT version, deleted, deleted_reason FROM resources WHERE arn = $1',
+  const { rows } = await tx.query<{ version: number; deleted: boolean; deleted_reason: DeletionReason | null; absent_as_of: Date | null }>(
+    'SELECT version, deleted, deleted_reason, absent_as_of FROM resources WHERE arn = $1',
     [arn],
   );
   const r = rows[0];
-  return r ? { version: r.version, deleted: r.deleted, deletedReason: r.deleted_reason } : null;
+  return r ? { version: r.version, deleted: r.deleted, deletedReason: r.deleted_reason, absentAsOf: r.absent_as_of } : null;
 }
 
 async function replaceRelationships(tx: Sql, resource: Resource) {

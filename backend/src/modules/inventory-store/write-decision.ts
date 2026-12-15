@@ -12,6 +12,8 @@ export interface StoredState {
   deleted: boolean;
   /** Why it is deleted: 'deletion-event' carries a real version; 'absent-from-scan' is inferred. */
   deletedReason: DeletionReason | null;
+  /** For an inferred deletion: start of the complete scan that did not return it. */
+  absentAsOf?: Date | null;
 }
 
 export type DeletionReason = 'deletion-event' | 'absent-from-scan';
@@ -23,14 +25,26 @@ export type UpsertDecision =
   | 'stale' //        we hold a newer version: ignore the payload
   | 'deleted-newer'; // we hold a deletion at least as new: stay deleted
 
-export function decideUpsert(stored: StoredState | null, incomingVersion: number): UpsertDecision {
+/**
+ * @param asOf when the incoming copy was known to be true: null for a read of
+ *   the present (a scan page, or a resource fetched by GET), or the event's
+ *   occurredAt for a resource carried inside a webhook, which may be delayed.
+ */
+export function decideUpsert(stored: StoredState | null, incomingVersion: number, asOf: Date | null = null): UpsertDecision {
   if (!stored) return 'create';
-  if (stored.deleted) {
-    if (incomingVersion > stored.version) return 'update'; // changed after the deletion we know about
-    // An inferred deletion keeps the last version we saw, so the same version
-    // coming back means the inference was wrong: the resource exists.
-    if (stored.deletedReason === 'absent-from-scan' && incomingVersion === stored.version) return 'update';
+  if (stored.deleted && stored.deletedReason === 'absent-from-scan') {
+    // We never saw a deletion version: the scan only showed it gone. The copy
+    // proves the resource exists only if it is newer evidence than that scan:
+    // a read of the present, or an event that happened after the scan started.
+    // A delayed event from before then only shows it existed before the scan.
+    if (incomingVersion < stored.version) return 'deleted-newer';
+    if (asOf === null) return 'update';
+    if (stored.absentAsOf && asOf.getTime() > stored.absentAsOf.getTime()) return 'update';
     return 'deleted-newer';
+  }
+  if (stored.deleted) {
+    // A deletion event carries a real version: only a newer one (changed after it) wins.
+    return incomingVersion > stored.version ? 'update' : 'deleted-newer';
   }
   if (incomingVersion > stored.version) return 'update';
   if (incomingVersion === stored.version) return 'same';

@@ -50,8 +50,21 @@ export class ScanWorker implements OnApplicationBootstrap, OnModuleDestroy {
     // The startup scan claims the current window, so the first tick does not scan
     // again seconds later (and a restart within a window adds no extra scan).
     await this.requestScan('startup');
-    this.timer = setInterval(() => void this.requestScan('schedule'), TICK_MS);
+    this.timer = setInterval(() => void this.tick(), TICK_MS);
     log.info({ rescanEveryMinutes: this.config.RESCAN_INTERVAL_MINUTES }, 'scans scheduled; initial scan requested');
+  }
+
+  /** Reclaims parts left by a dead worker (so a stuck scan closes), then asks for this window's scan. */
+  private async tick() {
+    try {
+      const { scansClosed } = await this.scans.reclaimDeadParts();
+      // This window's scan was likely refused while the dead scan still looked alive:
+      // scan again now rather than wait for the next window. One per 30 s across workers.
+      if (scansClosed) await this.queue.send<ScanStartJob>(Q.scanStart, { trigger: 'recovery' }, { singletonKey: 'recovery-scan', singletonSeconds: 30 });
+    } catch (err) {
+      log.error({ err }, 'could not check for dead scan parts; will try again on the next tick');
+    }
+    await this.requestScan('schedule');
   }
 
   /** Idempotent per window: only the first request in each window creates a job. */

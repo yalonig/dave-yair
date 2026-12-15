@@ -3,6 +3,8 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { AppConfig } from '../../src/config/config';
 import { DbService } from '../../src/db/db.service';
 import { Reconciler } from '../../src/modules/discovery/reconciler';
+import { EventApplierService } from '../../src/modules/events/event-applier.service';
+import { InventoryEvent } from '../../src/modules/events/event.types';
 import { ScanPartJob, ScanService } from '../../src/modules/discovery/scan.service';
 import { ResourceStore } from '../../src/modules/inventory-store/resource-store';
 import { Q } from '../../src/queue/queues';
@@ -34,7 +36,7 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
       pool = await freshTestDb();
       db = new DbService({ DATABASE_URL: testDbUrl } as AppConfig);
     } else {
-      await pool.query('TRUNCATE resources, relationships, scan_jobs CASCADE');
+      await pool.query('TRUNCATE resources, relationships, scan_jobs, received_events CASCADE');
     }
     fake = new FakeInventoryClient(catalog, 50).put(
       res('ec2:instance', 'i-1', 'us-east-1', { SubnetId: 'subnet-1' }),
@@ -44,7 +46,7 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
       bucketIn('logs', 'us-east-1'),
     );
     queue = new RecordingQueue();
-    scans = new ScanService(db, queue, fake, store, new Reconciler(store), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15 });
+    scans = new ScanService(db, queue, fake, store, new Reconciler(store), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
   });
   afterAll(async () => {
     await db?.onModuleDestroy();
@@ -146,6 +148,58 @@ describe.skipIf(!testDbUrl)('deletions inferred from scans (real Postgres)', () 
     await scan();
     expect(await resource(i1)).toMatchObject({ deleted: false, version: 1 });
     expect((await pool.query('SELECT count(*)::int AS n FROM relationships WHERE from_arn = $1', [i1])).rows[0].n).toBe(1);
+  });
+
+  // REVIEW: a webhook delayed past the scan that found the resource gone must not
+  // bring it back; only evidence newer than that scan may.
+  it('REVIEW: a delayed webhook from before the deleting scan does not revive the resource', async () => {
+    await scan();
+    const i2 = arnOf('i-2');
+    const copy = structuredClone(fake.resources.get(i2)!); // version 1, as the event carried it
+    const sentBeforeDeletion = new Date(Date.now() - 1000).toISOString();
+    fake.remove(i2); // deleted silently, no event
+    let deletingScanStart!: Date;
+    await scan(async (startedAt) => { deletingScanStart = startedAt; });
+    expect(await resource(i2)).toMatchObject({ deleted: true, deletedReason: 'absent-from-scan' });
+
+    const applier = new EventApplierService(db, store, fake, queue);
+    let seq = 0;
+    const event = (type: string, occurredAt: string, extra: Partial<InventoryEvent> = {}): InventoryEvent => ({
+      eventId: `late-${++seq}`, type, occurredAt, arn: i2, resourceType: 'ec2:instance',
+      region: 'us-east-1', accountId: copy.accountId, version: 1, ...extra,
+    });
+
+    // The update that was sent before the deletion arrives now, at the same version.
+    const late = await applier.apply({ receivedAt: new Date().toISOString(), event: event('resource.updated', sentBeforeDeletion, { resource: copy }) });
+    expect(late?.outcome).toBe('stale');
+    expect(await resource(i2)).toMatchObject({ deleted: true });
+    // And at a higher version, still from before the scan: the scan is newer evidence.
+    const lateV2 = await applier.apply({ receivedAt: new Date().toISOString(), event: event('resource.updated', sentBeforeDeletion, { version: 2, resource: { ...copy, version: 2 } }) });
+    expect(lateV2?.outcome).toBe('stale');
+    expect(await resource(i2)).toMatchObject({ deleted: true });
+
+    // An event that happened after that scan started does prove it exists.
+    const afterScan = new Date(deletingScanStart.getTime() + 1000).toISOString();
+    const fresh = await applier.apply({ receivedAt: new Date().toISOString(), event: event('resource.updated', afterScan, { resource: copy }) });
+    expect(fresh?.outcome).toBe('applied');
+    expect(await resource(i2)).toMatchObject({ deleted: false, version: 1 });
+  });
+
+  it('REVIEW: after an inferred deletion, a resource the worker fetches itself is current: it revives', async () => {
+    await scan();
+    const i2 = arnOf('i-2');
+    const copy = structuredClone(fake.resources.get(i2)!);
+    fake.remove(i2);
+    await scan();
+    expect(await resource(i2)).toMatchObject({ deleted: true });
+    fake.put(copy); // the GET now finds it: it exists right now, whatever the event's time
+    const applier = new EventApplierService(db, store, fake, queue);
+    const r = await applier.apply({ receivedAt: new Date().toISOString(), event: {
+      eventId: 'late-fetch', type: 'ec2.instance.tags.changed', occurredAt: new Date(0).toISOString(), arn: i2,
+      resourceType: 'ec2:instance', region: 'us-east-1', accountId: copy.accountId, version: 1,
+    } });
+    expect(r?.outcome).toBe('applied');
+    expect(await resource(i2)).toMatchObject({ deleted: false });
   });
 
   it('a resource already deleted by an event is left alone', async () => {

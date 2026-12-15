@@ -103,7 +103,8 @@ All optional; set in `.env` or the `environment:` block of `docker-compose.yml`.
 | `INVENTORY_RPS` / `INVENTORY_CONCURRENCY` | `8` / `4` | Request budget for the inventory API (the sim allows 10 rps) |
 | `INVENTORY_MAX_ATTEMPTS` / `INVENTORY_TIMEOUT_MS` | `6` / `10000` | Retries for 5xx, timeouts, network errors (429s have their own budget) |
 | `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | Used only if the sim's catalog cannot be read |
-| `SCAN_TIMEOUT_MINUTES` | `15` | A scan still running after this is marked failed (dead worker) |
+| `SCAN_PART_STALE_SECONDS` | `60` | A scan part with no heartbeat for this long belongs to a dead worker: marked failed, scan closes partial |
+| `SCAN_TIMEOUT_MINUTES` | `15` | Backstop: a scan still running after this is marked failed |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | Max age of a webhook timestamp (replay protection) |
 | `LOG_LEVEL` | `info` | `debug` adds framework and per-job detail |
 

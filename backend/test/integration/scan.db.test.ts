@@ -44,7 +44,7 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
       res('s3:bucket', 'logs', 'global'),
     );
     queue = new RecordingQueue();
-    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: ['us-east-1'], SCAN_TIMEOUT_MINUTES: 15 });
+    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: ['us-east-1'], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
   });
   afterAll(async () => {
     await db?.onModuleDestroy();
@@ -96,7 +96,7 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
 
   it('types the account offers but we do not support are recorded, not scanned', async () => {
     fake = new FakeInventoryClient({ ...catalog, resourceTypes: [...catalog.resourceTypes, { type: 'dynamodb:table', scope: 'regional' }] });
-    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15 });
+    scans = new ScanService(db, queue, fake, new ResourceStore(), new Reconciler(new ResourceStore()), { INVENTORY_REGIONS: [], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 60 });
     const { id, parts } = await runScan();
     expect(parts.some((p) => p.type === 'dynamodb:table')).toBe(false);
     expect((await pool.query('SELECT unsupported_types FROM scan_jobs WHERE id = $1', [id])).rows[0].unsupported_types).toEqual(['dynamodb:table']);
@@ -126,6 +126,85 @@ describe.skipIf(!testDbUrl)('ScanService (real Postgres, fake inventory)', () =>
     expect(row.status).toBe('failed');
     expect(row.error).toContain('abandoned');
     expect((await pool.query("SELECT count(*)::int AS n FROM scan_job_parts WHERE scan_job_id = $1 AND status = 'failed'", [old])).rows[0].n).toBe(5);
+  });
+
+  // REVIEW: a worker killed mid-scan used to block every new scan for 15 minutes.
+  it('REVIEW: a part whose worker died is reclaimed after its heartbeat stops; the scan closes partial and a new one starts', async () => {
+    const old = (await scans.start({ trigger: 'startup' }))!;
+    const parts = queue.take(Q.scanPart) as ScanPartJob[];
+    const [dead, ...rest] = parts;
+    for (const p of rest) await scans.runPart(p);
+    // The worker that took `dead` was killed: the part stays 'running', its heartbeat stops.
+    await pool.query(
+      `UPDATE scan_job_parts SET status = 'running', started_at = now() - interval '2 minutes', heartbeat_at = now() - interval '2 minutes'
+       WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3`,
+      [old, dead.type, dead.region],
+    );
+    expect(queue.take(Q.scanFinalize)).toHaveLength(0); // nothing would ever close it
+
+    const fresh = await scans.start({ trigger: 'schedule' }); // the next tick, a minute later, not 15
+    expect(fresh).not.toBeNull();
+    expect((await pool.query('SELECT status, deleted_count FROM scan_jobs WHERE id = $1', [old])).rows[0])
+      .toEqual({ status: 'partial', deleted_count: 0 });
+    const part = (await pool.query('SELECT status, error FROM scan_job_parts WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3',
+      [old, dead.type, dead.region])).rows[0];
+    expect(part.status).toBe('failed');
+    expect(part.error).toContain('no heartbeat');
+
+    // When the dead job's pg-boss lease finally expires, its retry finds the part closed and skips it.
+    await scans.runPart(dead);
+    expect((await pool.query('SELECT attempts FROM scan_job_parts WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3',
+      [old, dead.type, dead.region])).rows[0].attempts).toBe(0);
+  });
+
+  it('REVIEW: a slow but live part (recent heartbeat) is not reclaimed', async () => {
+    const id = (await scans.start({ trigger: 'startup' }))!;
+    const [p] = queue.take(Q.scanPart) as ScanPartJob[];
+    await pool.query(
+      `UPDATE scan_job_parts SET status = 'running', started_at = now() - interval '10 minutes', heartbeat_at = now() - interval '5 seconds'
+       WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3`,
+      [id, p.type, p.region],
+    );
+    expect(await scans.reclaimDeadParts()).toEqual({ parts: 0, scansClosed: 0 });
+    expect(await scans.start({ trigger: 'schedule' })).toBeNull(); // still running, rightly
+  });
+
+  it('REVIEW: a running part keeps its heartbeat fresh, even while a request is slow', async () => {
+    const slow = Object.create(fake) as FakeInventoryClient;
+    slow.listPage = async (slice, cursor) => {
+      await new Promise((r) => setTimeout(r, 2500)); // like waiting out a 429
+      return fake.listPage(slice, cursor);
+    };
+    scans = new ScanService(db, queue, slow, new ResourceStore(), new Reconciler(new ResourceStore()),
+      { INVENTORY_REGIONS: ['us-east-1'], SCAN_TIMEOUT_MINUTES: 15, SCAN_PART_STALE_SECONDS: 6 }); // beat every 1 s
+    const id = (await scans.start({ trigger: 'startup' }))!;
+    const [p] = queue.take(Q.scanPart) as ScanPartJob[];
+    const running = scans.runPart(p);
+    await new Promise((r) => setTimeout(r, 1800));
+    const row = (await pool.query(
+      'SELECT status, heartbeat_at > started_at + interval \'500 milliseconds\' AS beat FROM scan_job_parts WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3',
+      [id, p.type, p.region])).rows[0];
+    expect(row).toEqual({ status: 'running', beat: true });
+    await running;
+  }, 20_000);
+
+  it('REVIEW: a part reclaimed as dead that finishes after all (a stalled worker) is not counted', async () => {
+    const id = (await scans.start({ trigger: 'startup' }))!;
+    const parts = queue.take(Q.scanPart) as ScanPartJob[];
+    const [stalled, ...rest] = parts;
+    for (const p of rest) await scans.runPart(p);
+    // Simulate: the stalled worker claimed its part, then went silent long enough to be reclaimed.
+    await pool.query(
+      `UPDATE scan_job_parts SET status = 'running', started_at = now() - interval '2 minutes', heartbeat_at = now() - interval '2 minutes'
+       WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3`, [id, stalled.type, stalled.region]);
+    expect(await scans.reclaimDeadParts()).toEqual({ parts: 1, scansClosed: 1 });
+    expect((await pool.query('SELECT status FROM scan_jobs WHERE id = $1', [id])).rows[0].status).toBe('partial');
+    // finishPart for it now changes nothing and enqueues no second finalize.
+    const finish = (scans as unknown as { finishPart: (j: ScanPartJob, s: string, e: string | null) => Promise<boolean> }).finishPart.bind(scans);
+    expect(await finish(stalled, 'succeeded', null)).toBe(false);
+    expect((await pool.query('SELECT status FROM scan_job_parts WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3',
+      [id, stalled.type, stalled.region])).rows[0].status).toBe('failed');
+    expect(queue.take(Q.scanFinalize)).toHaveLength(0);
   });
 
   it('a redelivered part job after the part finished is skipped, and finalize runs once', async () => {

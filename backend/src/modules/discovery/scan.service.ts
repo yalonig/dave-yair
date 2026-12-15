@@ -17,7 +17,8 @@ const log = createLogger('scan');
 
 /** Queue payloads. Regions are stored as 'global' for global types. */
 export interface ScanStartJob {
-  trigger: 'startup' | 'schedule' | 'manual';
+  /** recovery: started right after a scan left by a dead worker was closed. */
+  trigger: 'startup' | 'schedule' | 'manual' | 'recovery';
 }
 export interface ScanPartJob {
   scanJobId: number;
@@ -56,11 +57,12 @@ export class ScanService {
     @Inject(INVENTORY_CLIENT) private readonly client: InventoryClient,
     private readonly store: ResourceStore,
     private readonly reconciler: Reconciler,
-    @Inject(APP_CONFIG) private readonly config: Pick<AppConfig, 'INVENTORY_REGIONS' | 'SCAN_TIMEOUT_MINUTES'>,
+    @Inject(APP_CONFIG) private readonly config: Pick<AppConfig, 'INVENTORY_REGIONS' | 'SCAN_TIMEOUT_MINUTES' | 'SCAN_PART_STALE_SECONDS'>,
   ) {}
 
   /** Starts a full scan unless one is already running. Returns its id, or null. */
   async start(job: ScanStartJob): Promise<number | null> {
+    await this.reclaimDeadParts();
     await this.abandonStaleScans();
 
     let catalog: Catalog | null = null;
@@ -111,7 +113,7 @@ export class ScanService {
     const label = sliceLabel(slice);
 
     const claimed = await this.db.query(
-      `UPDATE scan_job_parts p SET status = 'running', attempts = attempts + 1, started_at = now()
+      `UPDATE scan_job_parts p SET status = 'running', attempts = attempts + 1, started_at = now(), heartbeat_at = now()
        FROM scan_jobs s
        WHERE p.scan_job_id = $1 AND p.resource_type = $2 AND p.region = $3
          AND s.id = p.scan_job_id AND s.status = 'running' AND p.status IN ('pending', 'running')
@@ -126,6 +128,9 @@ export class ScanService {
     const totals = { pages: 0, resources: 0, created: 0, updated: 0 };
     let status: PartStatus = 'succeeded';
     let error: string | null = null;
+    // Proof of life while the part runs, including while it waits out a 429 or a
+    // retry: a part whose heartbeat stops is reclaimed (see reclaimDeadParts).
+    const heartbeat = setInterval(() => void this.beat(job), heartbeatMs(this.config.SCAN_PART_STALE_SECONDS));
     try {
       const pages = listSlice(this.client, slice, {
         onRestart: (n, err) => log.warn({ scanJobId, slice: label, restart: n, err: err.message }, 'cursor rejected, listing the slice again from the start'),
@@ -163,9 +168,14 @@ export class ScanService {
       } else {
         throw err; // database or bug: let the queue retry the part
       }
+    } finally {
+      clearInterval(heartbeat);
     }
 
-    await this.finishPart(job, status, error);
+    if (!(await this.finishPart(job, status, error))) {
+      log.warn({ scanJobId, slice: label }, 'scan part finished after it was reclaimed as dead; its result is not counted');
+      return;
+    }
     const fields = { scanJobId, slice: label, ...totals };
     if (status === 'succeeded') log.info(fields, 'scan part succeeded');
     else if (status === 'denied') log.warn({ ...fields, error }, 'scan part unreadable (access denied), skipped');
@@ -233,17 +243,66 @@ export class ScanService {
    * finish at the same moment exactly one of them sees "no parts left" and
    * enqueues the finalize job.
    */
-  private async finishPart(job: ScanPartJob, status: PartStatus, error: string | null) {
-    await this.db.tx(async (tx) => {
+  private async finishPart(job: ScanPartJob, status: PartStatus, error: string | null): Promise<boolean> {
+    return this.db.tx(async (tx) => {
       await tx.query('SELECT 1 FROM scan_jobs WHERE id = $1 FOR UPDATE', [job.scanJobId]);
-      await tx.query(
+      // Only a part still marked running: one reclaimed as dead meanwhile stays failed.
+      const updated = await tx.query(
         `UPDATE scan_job_parts SET status = $4, error = $5, finished_at = now()
-         WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3`,
+         WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3 AND status = 'running'`,
         [job.scanJobId, job.type, job.region, status, error],
       );
-      if (await remainingParts(tx, job.scanJobId)) return;
+      if (!updated.rowCount) return false;
+      if (await remainingParts(tx, job.scanJobId)) return true;
       await this.queue.send<ScanFinalizeJob>(Q.scanFinalize, { scanJobId: job.scanJobId }, { tx, singletonKey: `scan-${job.scanJobId}` });
+      return true;
     });
+  }
+
+  private async beat(job: ScanPartJob) {
+    try {
+      await this.db.query(
+        `UPDATE scan_job_parts SET heartbeat_at = now()
+         WHERE scan_job_id = $1 AND resource_type = $2 AND region = $3 AND status = 'running'`,
+        [job.scanJobId, job.type, job.region],
+      );
+    } catch (err) {
+      log.warn({ scanJobId: job.scanJobId, err: describe(err) }, 'scan part heartbeat failed; will retry');
+    }
+  }
+
+  /**
+   * A worker that dies mid-part (crash, OOM, kill) leaves the part 'running'
+   * with nobody working on it, and the scan 'running' so no new scan may start.
+   * pg-boss cannot tell a dead worker from a slow one until the job expires, so
+   * liveness is judged by the part's heartbeat instead: a part silent for
+   * SCAN_PART_STALE_SECONDS is marked failed. If that was the last part, the
+   * scan is closed now, as partial (so it deletes nothing), and the next scan
+   * can start. Called before every scan start and on each worker tick.
+   * A late finish from a worker that was only stalled is then ignored (finishPart).
+   * Returns how many parts were reclaimed and how many scans that closed.
+   */
+  async reclaimDeadParts(): Promise<{ parts: number; scansClosed: number }> {
+    const stale = this.config.SCAN_PART_STALE_SECONDS;
+    const { rows } = await this.db.query<{ scan_job_id: number; resource_type: string; region: string }>(
+      `UPDATE scan_job_parts p SET status = 'failed', error = $2, finished_at = now()
+         FROM scan_jobs s
+        WHERE s.id = p.scan_job_id AND s.status = 'running' AND p.status = 'running'
+          AND coalesce(p.heartbeat_at, p.started_at) < now() - make_interval(secs => $1::int)
+        RETURNING p.scan_job_id, p.resource_type, p.region`,
+      [stale, `worker stopped: no heartbeat for ${stale} s`],
+    );
+    for (const r of rows) {
+      log.warn({ scanJobId: r.scan_job_id, slice: `${r.resource_type}/${r.region}`, staleSeconds: stale },
+        'scan part reclaimed: its worker stopped responding; marked failed, so the scan will be partial');
+    }
+    let scansClosed = 0;
+    for (const scanJobId of new Set(rows.map((r) => r.scan_job_id))) {
+      const left = await this.db.tx((tx) => remainingParts(tx, scanJobId));
+      // finalize is idempotent: a finalize job may also be on its way.
+      if (left === 0 && (await this.finalize({ scanJobId }))) scansClosed++;
+    }
+    return { parts: rows.length, scansClosed };
   }
 
   /** A worker that died mid-scan leaves it 'running'; close such scans so a new one can start. */
@@ -264,6 +323,11 @@ export class ScanService {
       log.warn({ scanJobId: id, timeoutMinutes: this.config.SCAN_TIMEOUT_MINUTES }, 'scan abandoned (timed out), marked failed');
     }
   }
+}
+
+/** Six beats per stale window: a dead part is noticed, a slow one never mistaken for dead. */
+function heartbeatMs(staleSeconds: number): number {
+  return Math.max(1000, Math.floor((staleSeconds * 1000) / 6));
 }
 
 async function remainingParts(tx: Sql, scanJobId: number): Promise<number> {

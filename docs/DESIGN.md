@@ -36,6 +36,7 @@ logs an error. Correctness comes from idempotency, not from delivery semantics:
 | a webhook delivery | `received_events` primary key on the event id (counted in `deliveries`) |
 | a change (two event ids, same version; or a scan and an event) | the version rule: same version = no-op |
 | a queued job (redelivery after a crash) | each handler checks state first (part already finished, event already processed, scan already closed) |
+| a scan part whose worker died | its heartbeat stops: after 60 s it is marked failed, the scan closes as partial (deleting nothing) and a recovery scan starts. pg-boss alone cannot tell dead from slow until the job expires |
 | a finding event | one open finding per (kind, resource), enforced by a unique index; opened/resolved published in the same transaction as the row change |
 
 **Ordering is not relied on either.** Events are applied in parallel; the version rule makes the
@@ -80,7 +81,9 @@ writers cannot race between check and write:
 | nothing | any | create |
 | live, version v | > v / = v / < v | update / no-op (duplicate) / ignore (stale) |
 | deleted by an event at v | ≤ v | stays deleted |
-| deleted by absence at v | = v | revived: the inference was wrong |
+| deleted by absence at v (scan started at S) | ≥ v, read now (scan page, or fetched by the worker) | revived: the inference was wrong |
+| deleted by absence at v (scan started at S) | ≥ v, carried in an event that happened after S | revived |
+| deleted by absence at v (scan started at S) | carried in an event that happened before S | stays deleted: a delayed event only shows it existed before the scan |
 | any | deletion at d | applies only if d > stored version; unseen ARN → tombstone |
 
 ## How scans and events reconcile
@@ -257,10 +260,13 @@ OpenTelemetry tracing.
 
 ## Verification
 
-- **133 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
+- **147 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
   checks) and integration against real Postgres and pg-boss (scans with denied and failing slices,
   every deletion rule, events in random order delivered twice, concurrent writers and evaluators,
-  dead-lettering, scheduling when processes start together) and against the real sim.
+  dead-lettering, scheduling when processes start together, a worker dying mid-part) and against the
+  real sim.
+- **Crash test**: the worker killed with `kill -9` in the middle of a scan against the real sim, then
+  restarted. The dead parts are reclaimed after 60 s and a recovery scan starts at 63 s.
 - **End-to-end verifier** (README), run against the real sim through its whole timeline, at default
   settings and at hostile ones: seed 7, 20% server errors, 50% duplicate and 50% reordered webhooks,
   half the rate limit, double the latency, snapshots on. Final result: the model identical to the sim
@@ -295,6 +301,20 @@ Found in review, after the first submission-ready commit:
    existed. It no longer does.
 10. **The freeze was too broad**: any resource in an unreadable slice was frozen, even when an event had
     since delivered its full new data. Only copies older than the loss of access are frozen now.
+
+Found by a second, independent review (it reproduced both):
+
+11. **A delayed webhook could bring back a resource a scan had deleted.** An inferred deletion keeps
+    the last version seen, and that same version coming back counted as "the inference was wrong",
+    whatever its source. True for a scan, which shows the present; not for a webhook, which only
+    shows the resource as of when the event happened. With the sim's reordering, an update sent
+    before a silent deletion could land after the scan that found it gone, and at the end of the
+    timeline (scans partial for good) the ghost would never be removed. Now an inferred deletion
+    records its scan's start, and an event's copy revives it only if the event happened after that.
+12. **A worker killed mid-scan blocked every new scan for 15 minutes.** Only one scan may run, and a
+    dead worker's parts stayed `running` until the job's 15-minute expiry or the scan timeout, longer
+    than the whole sim timeline. Parts now send a heartbeat every 10 s; one silent for 60 s is marked
+    failed, the scan closes as partial and a recovery scan starts. Measured: 63 s from kill to scan.
 
 ## How I worked
 

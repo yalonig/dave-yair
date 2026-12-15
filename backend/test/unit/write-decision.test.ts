@@ -3,7 +3,10 @@ import { StoredState, decideDelete, decideUpsert } from '../../src/modules/inven
 
 const live = (version: number): StoredState => ({ version, deleted: false, deletedReason: null });
 const deletedByEvent = (version: number): StoredState => ({ version, deleted: true, deletedReason: 'deletion-event' });
-const deletedByAbsence = (version: number): StoredState => ({ version, deleted: true, deletedReason: 'absent-from-scan' });
+const SCAN_START = new Date('2026-01-01T12:00:00Z');
+const deletedByAbsence = (version: number): StoredState => ({ version, deleted: true, deletedReason: 'absent-from-scan', absentAsOf: SCAN_START });
+const before = new Date(SCAN_START.getTime() - 60_000);
+const after = new Date(SCAN_START.getTime() + 60_000);
 
 describe('decideUpsert', () => {
   it.each([
@@ -15,10 +18,25 @@ describe('decideUpsert', () => {
     ['older than a deletion event', deletedByEvent(6), 5, 'deleted-newer'],
     ['same version as a deletion event', deletedByEvent(6), 6, 'deleted-newer'],
     ['newer than a deletion: changed again after it', deletedByEvent(6), 7, 'update'],
-    ['inferred deletion, same version reappears: inference was wrong', deletedByAbsence(4), 4, 'update'],
+    ['inferred deletion, a scan or fetch sees the same version: inference was wrong', deletedByAbsence(4), 4, 'update'],
     ['inferred deletion, older version: still deleted', deletedByAbsence(4), 3, 'deleted-newer'],
   ] as const)('%s', (_name, stored, incoming, expected) => {
     expect(decideUpsert(stored, incoming)).toBe(expected);
+  });
+
+  // REVIEW: a webhook's copy is only true as of the event's time. Delayed, it must
+  // not undo the evidence of a scan that started after it happened.
+  it.each([
+    ['delayed event from before the scan, same version: stays deleted', deletedByAbsence(4), 4, before, 'deleted-newer'],
+    ['delayed event from before the scan, newer version: stays deleted', deletedByAbsence(4), 5, before, 'deleted-newer'],
+    ['event from after the scan started, same version: it exists', deletedByAbsence(4), 4, after, 'update'],
+    ['event from after the scan started, newer version: it exists', deletedByAbsence(4), 5, after, 'update'],
+    ['event at the very moment the scan started: the scan wins', deletedByAbsence(4), 4, SCAN_START, 'deleted-newer'],
+    ['event, older version, after the scan: still stale', deletedByAbsence(4), 3, after, 'deleted-newer'],
+    ['deletion event tombstone: event time does not matter, version does', deletedByEvent(6), 7, before, 'update'],
+    ['live resource: event time does not matter', live(3), 4, before, 'update'],
+  ] as const)('%s', (_name, stored, incoming, asOf, expected) => {
+    expect(decideUpsert(stored, incoming, asOf)).toBe(expected);
   });
 });
 

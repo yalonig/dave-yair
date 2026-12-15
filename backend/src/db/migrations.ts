@@ -136,4 +136,18 @@ CREATE TABLE dead_letters (
 );
 `,
   },
+  {
+    id: '002_absence_and_heartbeats',
+    sql: `
+-- For deleted_reason = 'absent-from-scan': start of the complete scan that did
+-- not return the resource. A delayed event that happened before this proves only
+-- that it existed before the scan, so it cannot bring the resource back.
+ALTER TABLE resources ADD COLUMN absent_as_of TIMESTAMPTZ;
+
+-- A running part's worker updates this every few seconds. A part whose heartbeat
+-- stops belongs to a dead worker: it is marked failed (the scan becomes partial
+-- and deletes nothing) instead of blocking every new scan until a long timeout.
+ALTER TABLE scan_job_parts ADD COLUMN heartbeat_at TIMESTAMPTZ;
+`,
+  },
 ];

@@ -73,6 +73,9 @@ export class EventApplierService {
 
     let resource: Resource;
     let detail: string | null = null;
+    // When the copy we apply was true: the event's time for a resource carried
+    // in the webhook (it may have been delayed), null for one we fetched now.
+    let asOf: Date | null = new Date(event.occurredAt);
     if (FULL_RESOURCE_EVENTS.has(event.type)) {
       const parsed = ResourceSchema.safeParse(event.resource);
       if (!parsed.success || parsed.data.arn !== event.arn) {
@@ -98,11 +101,12 @@ export class EventApplierService {
         return this.finish(event, 'not-found', 'resource no longer exists; its deletion event or the next complete scan will remove it', false);
       }
       resource = fetched;
+      asOf = null;
       detail = `fetched version ${fetched.version}`;
     }
 
     const result = await this.db.tx(async (tx) => {
-      const r = await this.store.upsert(tx, resource, { kind: 'event', eventId: event.eventId, at });
+      const r = await this.store.upsert(tx, resource, { kind: 'event', eventId: event.eventId, at, asOf });
       const [outcome, d, changed] = fromUpsert(r.decision, r.storedVersion);
       return this.record(tx, event, outcome, [detail, d].filter(Boolean).join('; ') || null, changed);
     });

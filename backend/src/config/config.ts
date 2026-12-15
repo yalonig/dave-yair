@@ -16,7 +16,18 @@ const schema = z.object({
     .string()
     .default('us-east-1,eu-west-1,ap-southeast-2')
     .transform((s) => s.split(',').map((r) => r.trim()).filter(Boolean)),
-  /** A scan still running after this long is abandoned (worker died mid-scan) and marked failed. */
+  /**
+   * A running scan part whose worker has not sent a heartbeat for this long is
+   * treated as dead: the part is marked failed and the scan closes as partial,
+   * so a crashed worker delays the next scan by about a minute, not a timeout.
+   * Workers beat every sixth of this (10 s by default), also while waiting out
+   * a 429 or a retry, so a slow but live part is never mistaken for a dead one.
+   */
+  SCAN_PART_STALE_SECONDS: z.coerce.number().int().min(6).max(3600).default(60),
+  /**
+   * Backstop: a scan still running after this long is abandoned and marked
+   * failed (e.g. a part job lost to the dead-letter queue never finished).
+   */
   SCAN_TIMEOUT_MINUTES: z.coerce.number().int().min(1).max(240).default(15),
   /**
    * Minutes between scheduled full rescans (cron granularity is one minute).

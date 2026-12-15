@@ -42,6 +42,9 @@ const WORK_QUEUES: Omit<QueueDefinition, 'deadLetter'>[] = [
   { name: Q.inventoryEvent, policy: 'standard', retryLimit: 8, retryDelay: 2, retryBackoff: true, expireInSeconds: 120 },
   { name: Q.scanStart, policy: 'stately', retryLimit: 3, retryDelay: 5, retryBackoff: true, expireInSeconds: 60 },
   // A part retries its own HTTP calls internally; the job-level retry only covers a crashed worker.
+  // Liveness is judged by the part's heartbeat (ScanService.reclaimDeadParts), not by this expiry:
+  // a dead worker's part is failed within a minute; when its job later expires, the retry finds
+  // the part already finished and skips it.
   { name: Q.scanPart, policy: 'standard', retryLimit: 2, retryDelay: 5, retryBackoff: true, expireInSeconds: 900 },
   { name: Q.scanFinalize, policy: 'standard', retryLimit: 5, retryDelay: 5, retryBackoff: true, expireInSeconds: 300 },
   { name: Q.findingsEvaluate, policy: 'stately', retryLimit: 5, retryDelay: 2, retryBackoff: true, expireInSeconds: 300 },
