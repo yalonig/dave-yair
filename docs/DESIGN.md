@@ -49,7 +49,8 @@ a 2 s budget).
 
 ## The storage model, and why it fits
 
-**Postgres only** (Neo4j is left in compose, unused).
+**Postgres only.** The starter compose also ran Neo4j; I removed it rather than ship an unused
+service (reasons under "Why not a graph database" below).
 
 - `resources`: one row per ARN, fed by scans and events alike: version, attributes (JSONB, AWS
   field names), tags, and bookkeeping for reconciliation (`last_seen_scan_job_id`,

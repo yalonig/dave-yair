@@ -19,7 +19,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-That starts six containers: `postgres`, `neo4j` (provided, unused), `inventory-sim`, and the
+That starts five containers: `postgres`, `inventory-sim`, and the
 backend's three processes, built from one image:
 
 | Service        | Does |

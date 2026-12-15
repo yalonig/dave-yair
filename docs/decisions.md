@@ -10,6 +10,7 @@
 - Postgres 16 as the single store: resource model, relationships, scans, findings
 - pg-boss as the queue (lives in the same Postgres)
 - Neo4j: left in compose but unused for now; possible read-only projection later
+  (later: removed from compose and .env.example, since nothing used it)
 
 ## Why one store
 Event dedupe, the version-guarded resource write, the findings diff and the
