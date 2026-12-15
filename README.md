@@ -1,40 +1,46 @@
-# AWS account inventory: scans, change events, findings
+# AWS account inventory
 
-Backend for the dave.io engineering assignment (brief: [`docs/ASSIGNMENT.md`](docs/ASSIGNMENT.md)).
-It keeps an accurate, current model of an AWS account (played by `inventory-sim/`) from full
-scans and change events, and raises findings (`finding.opened` / `finding.resolved`) for
-public S3 buckets, admin IAM roles and what uses them, EC2 instances in public subnets,
-unattached EBS volumes and Elastic IPs, and, as the worked "add a new type" example,
-publicly shared EBS snapshots.
+My backend for the dave.io engineering assignment ([the brief](docs/ASSIGNMENT.md)).
 
-**Read next:** [`docs/DESIGN.md`](docs/DESIGN.md), the design note (queue, storage, reconciliation,
-scale, ReadOnlyAccess, extending, next steps, feedback on the brief), and, for the details behind
-it, [`docs/DESIGN-details.md`](docs/DESIGN-details.md).
+It keeps an up-to-date picture of an AWS account, played here by `inventory-sim/`. It reads the
+account with full scans, applies the change events the account sends, and raises a finding for
+each problem it sees:
+
+- public S3 buckets
+- IAM roles with admin access, and what uses them
+- EC2 instances in a public subnet
+- EBS volumes and Elastic IPs attached to nothing
+- publicly shared EBS snapshots (my example of adding a new type and a new problem)
+
+The design note is [`docs/DESIGN.md`](docs/DESIGN.md). The longer version, with rule tables and
+everything I tested, is [`docs/DESIGN-details.md`](docs/DESIGN-details.md).
 
 ## Run it
 
-Requires Docker with Compose v2. Nothing else (no local Node needed).
+You need Docker with Compose v2, nothing else.
 
 ```bash
 cp .env.example .env
 docker compose up -d --build
 ```
 
-That starts five containers: `postgres`, `inventory-sim`, and the
-backend's three processes, built from one image:
+This starts five containers: `postgres`, `inventory-sim`, and three backend processes built from
+one image:
 
-| Service        | Does |
-|----------------|------|
-| `api`          | Webhook receiver on :3000: verifies the signature, records the event id, enqueues, answers in milliseconds. Also `/healthz`, `/readyz`, `/metrics`. |
-| `worker`       | Scans (startup, then every minute), applies events, infers deletions, evaluates findings, records dead letters. |
-| `findings-log` | Consumes `finding.opened` / `finding.resolved` from the queue and logs them. |
+| Service | What it does |
+|---|---|
+| `api` | Receives the webhooks on port 3000: checks the signature, saves the event id, queues the work, answers right away. Also `/healthz`, `/readyz` and `/metrics`. |
+| `worker` | Runs the scans (at startup, then every minute), applies events, works out deletions, and checks for findings. |
+| `findings-log` | Reads `finding.opened` / `finding.resolved` from the queue and logs them. |
 
-The queue is [pg-boss](https://github.com/timgr/pg-boss), in the same Postgres. Within ~10 s
-the first scan has finished and ~130 findings are open; the sim then changes the account about
-once a minute for ~11 minutes, and you can watch the events and findings follow.
+The queue is [pg-boss](https://github.com/timgr/pg-boss), which lives in the same Postgres.
 
-**Starting over.** `docker compose restart inventory-sim` restarts the sim's history at version 1,
-so our stored versions would make every new event look old. Reset both together:
+About 10 seconds after startup the first scan is done and about 127 findings are open. The
+simulator then changes the account once a minute for about 11 minutes, and you can watch the
+events and findings follow.
+
+**Starting over.** Restarting only the simulator starts its versions again from 1, and our stored
+versions would make every new event look old. So reset both:
 
 ```bash
 docker compose down -v && docker compose up -d --build
@@ -44,18 +50,18 @@ docker compose down -v && docker compose up -d --build
 
 ### Logs
 
-One JSON object per line, each with `process` and `component`. Filters for what the brief asks to see:
+One JSON line per action. Each line says which `process` and `component` wrote it.
 
-| What | PowerShell | bash + jq |
+| To see | PowerShell | bash + jq |
 |---|---|---|
 | Scans: start, end, what couldn't be read | `docker compose logs worker \| Select-String '"component":"scan"'` | `docker compose logs --no-log-prefix worker \| jq -c 'select(.component=="scan")'` |
-| Each event received, then applied or ignored (duplicate / older version) | `docker compose logs api worker \| Select-String 'event (received\|applied\|ignored\|not applied)'` | `... \| jq -c 'select(.component=="webhook" or .component=="events")'` |
-| Each deletion and why | `docker compose logs worker \| Select-String 'resource deleted'` | `... \| jq -c 'select(.msg \| startswith("resource deleted"))'` |
-| Each finding opened or resolved | `docker compose logs findings-log \| Select-String 'finding\.'` | `docker compose logs --no-log-prefix findings-log \| jq -c .` |
-| Jobs that exhausted their retries | `docker compose logs worker \| Select-String 'dead-lettered'` | `... \| jq -c 'select(.component=="dead-letters")'` |
+| Events received, applied or ignored | `docker compose logs api worker \| Select-String 'event (received\|applied\|ignored\|not applied)'` | `... \| jq -c 'select(.component=="webhook" or .component=="events")'` |
+| Deletions and why | `docker compose logs worker \| Select-String 'resource deleted'` | `... \| jq -c 'select(.msg \| startswith("resource deleted"))'` |
+| Findings opened or resolved | `docker compose logs findings-log \| Select-String 'finding\.'` | `docker compose logs --no-log-prefix findings-log \| jq -c .` |
+| Jobs that failed every retry | `docker compose logs worker \| Select-String 'dead-lettered'` | `... \| jq -c 'select(.component=="dead-letters")'` |
 
-Every finding event carries a `cause` (`scan 12 complete`, `event evt_...`): grep for that id to
-follow a finding back through the worker and api logs to the scan or webhook that caused it.
+Every finding event has a `cause`, such as `scan 12 complete` or `event evt_...`. Search the logs
+for it to see the scan or webhook that led to the finding.
 
 ### Database
 
@@ -64,111 +70,112 @@ docker compose exec postgres psql -U dave -d dave
 ```
 
 ```sql
--- Scans: complete = every slice read; only complete scans infer deletions.
+-- Scans. Only a complete scan (every part read) is allowed to delete anything.
 SELECT id, trigger, status, parts_ok, parts_failed, deleted_count, finished_at - started_at AS took
   FROM scan_jobs ORDER BY id DESC LIMIT 10;
--- What a scan could not read, and why.
-SELECT scan_job_id, resource_type, region, status, error FROM scan_job_parts WHERE status <> 'succeeded';
+-- The parts a scan could not read, and why.
+SELECT scan_job_id, resource_type, region, status, error FROM scan_job_parts
+ WHERE status NOT IN ('succeeded', 'not-offered');
 
--- The account model: one row per ARN, fed by scans and events. Deleted rows stay as tombstones.
+-- The account: one row per resource. Deleted resources are kept, marked deleted.
 SELECT resource_type, count(*) FILTER (WHERE NOT deleted) AS live, count(*) FILTER (WHERE deleted) AS deleted
   FROM resources GROUP BY 1 ORDER BY 1;
-SELECT from_arn, kind, target_ref FROM relationships LIMIT 20;        -- edges derived from attributes
+SELECT from_arn, kind, target_ref FROM relationships LIMIT 20;
 
--- Webhook events: deliveries > 1 = duplicates; outcome = what the worker did.
+-- Webhooks: deliveries > 1 means it arrived more than once; outcome is what we did with it.
 SELECT event_type, version, deliveries, outcome, detail FROM received_events ORDER BY received_at;
 
--- Findings, with the evidence that makes each one a problem.
+-- Findings, with the evidence for each.
 SELECT kind, status, resource_arn, details, opened_at, resolved_at, resolution FROM findings ORDER BY opened_at;
 
-SELECT queue, data, error FROM dead_letters;                           -- jobs that exhausted retries
+-- Jobs that failed every retry.
+SELECT queue, data, error FROM dead_letters;
 ```
 
 ### Metrics
 
-`http://localhost:3000/metrics` (Prometheus text). Read from Postgres at scrape time, so one endpoint
-covers all three processes: resources by type, scans by status, age of the last scan and of the last
-*complete* scan, webhook outcomes and duplicates, open findings by kind and severity, queue backlog,
-dead letters. What each is for: [DESIGN-details.md](docs/DESIGN-details.md#observability).
+`http://localhost:3000/metrics`, in Prometheus format. It is read from the database, so one endpoint
+covers all three processes: resources by type, scans by status, how long since the last scan and
+the last *complete* scan, webhook outcomes, open findings, queue backlog and dead letters. Which ones
+are worth an alert: [DESIGN-details.md](docs/DESIGN-details.md#watching-it-run).
 
 ## Configuration
 
-All optional; set in `.env` or the `environment:` block of `docker-compose.yml`. Validated at startup
-(a bad value stops the process with a message naming it).
+All optional. Set them in `.env` or in `docker-compose.yml`. A bad value stops the process at
+startup with a message naming it.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SIM_WEBHOOK_SECRET` | `change-me-webhook-secret` | Shared with the sim; HMAC key for webhook signatures |
-| `SIM_WEBHOOK_URL` | `http://api:3000/webhooks/inventory` | Read by the sim: where it sends events |
-| `RESCAN_INTERVAL_MINUTES` | `1` | Full rescan cadence (a scan of this account is ~40 requests, ~5 s) |
-| `INVENTORY_RPS` / `INVENTORY_CONCURRENCY` | `8` / `4` | Request budget for the inventory API (the sim allows 10 rps) |
-| `INVENTORY_MAX_ATTEMPTS` / `INVENTORY_TIMEOUT_MS` | `6` / `10000` | Retries for 5xx, timeouts, network errors (429s have their own budget) |
-| `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | Regions every scan reads (the account's three) |
-| `SCAN_PART_STALE_SECONDS` | `60` | A scan part with no heartbeat for this long belongs to a dead worker: marked failed, scan closes partial |
-| `SCAN_TIMEOUT_MINUTES` | `15` | Backstop: a scan still running after this is marked failed |
-| `WEBHOOK_TOLERANCE_SECONDS` | `300` | Max age of a webhook timestamp (replay protection) |
-| `LOG_LEVEL` | `info` | `debug` adds framework and per-job detail |
+| `SIM_WEBHOOK_SECRET` | `change-me-webhook-secret` | Key for the webhook signatures, shared with the simulator |
+| `SIM_WEBHOOK_URL` | `http://api:3000/webhooks/inventory` | Where the simulator sends events |
+| `RESCAN_INTERVAL_MINUTES` | `1` | How often to run a full scan (one scan here is ~40 requests, ~5 s) |
+| `INVENTORY_RPS` / `INVENTORY_CONCURRENCY` | `8` / `4` | Requests per second, and at once, to the inventory API (the simulator allows 10 per second) |
+| `INVENTORY_MAX_ATTEMPTS` / `INVENTORY_TIMEOUT_MS` | `6` / `10000` | Retries for server errors and timeouts (a 429 has its own limit) |
+| `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | The regions every scan reads |
+| `SCAN_PART_STALE_SECONDS` | `60` | A scan part silent this long belongs to a dead worker: it is marked failed |
+| `SCAN_TIMEOUT_MINUTES` | `15` | Last resort: a scan still running after this is marked failed |
+| `WEBHOOK_TOLERANCE_SECONDS` | `300` | Oldest webhook timestamp we accept |
+| `LOG_LEVEL` | `info` | `debug` for more detail |
 
 ## Tests
 
 ```bash
 cd backend && npm ci
-npm test                                   # unit tests, no services needed
+npm test                       # unit tests, no services needed
 ```
 
-Integration tests use real Postgres and, for some, the real sim. With `docker compose up` running:
+The integration tests need Postgres, and two of them need the simulator. With `docker compose up`
+running:
 
 ```bash
-docker compose exec postgres createdb -U dave dave_test       # once; tests wipe and migrate it
+docker compose exec postgres createdb -U dave dave_test       # once
 TEST_DATABASE_URL=postgres://dave:dave@localhost:5432/dave_test INVENTORY_API_URL=http://localhost:4000 \
   npm run test:integration
 ```
 
-(PowerShell: `$env:TEST_DATABASE_URL="postgres://dave:dave@localhost:5432/dave_test"; $env:INVENTORY_API_URL="http://localhost:4000"; npm run test:integration`.)
-The test helper refuses any database whose name does not end in `_test`.
+In PowerShell: `$env:TEST_DATABASE_URL="postgres://dave:dave@localhost:5432/dave_test"; $env:INVENTORY_API_URL="http://localhost:4000"; npm run test:integration`.
+The tests refuse any database whose name doesn't end in `_test`, because they wipe it.
 
-`fuzz.db.test.ts` runs our own random scenarios (30 by default; `FUZZ_SEEDS=300` for more,
-`FUZZ_ONLY=<seed>` to replay one). A failure names its seed and prints the history of the resource
-involved.
+`fuzz.db.test.ts` runs random scenarios of my own, separate from the simulator's: random changes,
+lost and late webhooks, parts of the account becoming unreadable. It runs 30 by default.
+`FUZZ_SEEDS=300` runs more, and `FUZZ_ONLY=<number>` replays one.
 
-**End-to-end verifier.** `backend/scripts/verify-against-sim.py` re-reads the sim over HTTP and checks
-everything stored against it, independently of the backend's code: model vs sim, relationships vs
-attributes, findings re-derived from raw attributes, one `opened` (and at most one `resolved`) event per
-finding, all webhooks processed, no stuck scans, no dead letters. As its answer key it reads the
-sim's undocumented `/admin/state` and `/v1/catalog`, which the backend itself never calls. Needs
-python3 and `psql`:
+**Checking a run end to end.** `backend/scripts/verify-against-sim.py` compares everything in the
+database with the simulator: every resource, relationship and finding, one `opened` (and at most one
+`resolved`) event per finding, every webhook handled, no stuck scans. As its answer key it uses the
+simulator's undocumented `/admin/state` and `/v1/catalog`; the backend itself never calls them. It
+needs python3 and `psql`:
 
 ```bash
 PGPASSWORD=dave python3 backend/scripts/verify-against-sim.py http://localhost:4000 dave
 ```
 
-Results of running it under the default and much harsher sim settings: [DESIGN-details.md § Verification](docs/DESIGN-details.md#verification).
+What it found with different simulator settings: [DESIGN-details.md](docs/DESIGN-details.md#how-it-was-checked).
 
-## Layout
+## Where things are
 
 ```
 backend/src/
-  main-api.ts, main-worker.ts, main-findings-log.ts   one entry per process
-  config/            validated configuration
-  db/                pool + transactions, migrations (run by every process; advisory-locked)
-  queue/             pg-boss wrapper; every queue, its retry policy and dead-letter queue
+  main-api.ts, main-worker.ts, main-findings-log.ts   one entry point per process
+  config/            settings, checked at startup
+  db/                database connection and migrations
+  queue/             every queue, its retries and its dead-letter queue
   modules/
-    inventory-client/  the only code that calls the inventory API: paging, retries, 429s, rate limit
-    resource-types/    registry: one entry per resource type (scope + relationships)
-    inventory-store/   the only code that writes the model; version rules in write-decision.ts
-    discovery/         scans: planning, parts, closing, deletion inference, rescan timer
-    events/            webhook receiver (api) and event application (worker)
-    findings/          account model, policy evaluation, one detector per kind, open/resolve engine
-    findings-log/      consumer of finding events
-    dead-letters/      consumer of every dead-letter queue
+    inventory-client/  the only code that calls the inventory API (paging, retries, rate limits)
+    resource-types/    one entry per resource type
+    inventory-store/   the only code that writes resources; the version rule is in write-decision.ts
+    discovery/         scans and deletions
+    events/            the webhook (api) and applying events (worker)
+    findings/          one file per kind of problem, and the code that opens and resolves findings
+    findings-log/      logs finding events
+    dead-letters/      records jobs that failed every retry
     health/            /healthz, /readyz, /metrics
-backend/test/        unit/, integration/, fakes/ (in-memory inventory API), support/
+backend/test/        unit and integration tests, and a fake inventory API
 backend/scripts/     verify-against-sim.py
-docs/                DESIGN.md (design note), DESIGN-details.md (the details behind it),
-                     decisions.md (working log), ASSIGNMENT.md (the brief)
-infra/               readonly-role.yaml (as provided), scanner-role.yaml (proposed replacement)
+docs/                DESIGN.md, DESIGN-details.md, decisions.md (my working notes), ASSIGNMENT.md (the brief)
+infra/               readonly-role.yaml (as given) and scanner-role.yaml (my proposed replacement)
 ```
 
-`backend/SUGGESTED.md` was a suggestion; where this layout differs (three entry points, Postgres
-instead of a Neo4j `graph` module, a type registry instead of per-type scanner classes), the design
-note says why.
+`backend/SUGGESTED.md` was a suggested layout. Where mine differs (three entry points, Postgres
+instead of a Neo4j module, one list of resource types instead of a scanner class per type), the
+design note explains why.
