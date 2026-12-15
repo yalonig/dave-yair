@@ -319,15 +319,28 @@ Found in review, after the first submission-ready commit:
 ## What I would build next, with another week
 
 1. Per-slice reconciliation behind a flag (below), and incremental findings evaluation.
-2. A real-AWS `InventoryClient` (assume role with ExternalId; Describe/List calls, or AWS Config /
+2. **A confidence level on each resource's existence**, so a resource the scans keep missing is
+   visible as such without breaking the brief's deletion rule (flagging is not deleting):
+   - `present`: a scan or an event saw it recently.
+   - `possibly-deleted`: a scan read the resource's **own** slice successfully and did not return
+     it, with no event about it since the scan started, but the scan as a whole was partial, so the
+     rule forbids deleting. Each further scan that misses it raises a counter (`missed_scans`, with
+     `first_missed_at`), so "unseen in 1 scan" and "unseen in 30 scans over half an hour" read
+     differently.
+   - `unknown`: its own slice was the unreadable one, so there is no evidence either way.
+   A sighting (a scan returns it, or an event touches it) resets it to `present`; a complete scan or
+   a deletion event deletes it as today. Findings on a `possibly-deleted` resource would carry the
+   flag rather than resolve, and `/metrics` would count resources per level. This closes most of
+   the gap in the known limitation above while keeping deletions to the evidence the brief demands.
+3. A real-AWS `InventoryClient` (assume role with ExternalId; Describe/List calls, or AWS Config /
    Resource Explorer as the listing source) and CloudTrail/EventBridge as the event source.
-3. Set-based page upserts; account-partitioned tables and per-account budgets.
-4. Deeper policy evaluation: Deny statements in attached policies, `NotAction`/`NotPrincipal`,
+4. Set-based page upserts; account-partitioned tables and per-account budgets.
+5. Deeper policy evaluation: Deny statements in attached policies, `NotAction`/`NotPrincipal`,
    account-level S3 PublicAccessBlock, SCPs
    (or delegate to IAM Access Analyzer), and redact Lambda `Environment` at ingestion.
-5. Exported client metrics and OpenTelemetry traces; a replay command for dead letters; retention
+6. Exported client metrics and OpenTelemetry traces; a replay command for dead letters; retention
    for `received_events`.
-6. Detect a sim restart (versions going backwards with newer timestamps) instead of requiring a reset.
+7. Detect a sim restart (versions going backwards with newer timestamps) instead of requiring a reset.
 
 ## What the brief got wrong
 
