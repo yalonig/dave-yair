@@ -89,7 +89,14 @@ SELECT event_type, version, deliveries, outcome, detail FROM received_events ORD
 SELECT kind, status, resource_arn, details, opened_at, resolved_at, resolution FROM findings ORDER BY opened_at;
 
 -- Jobs that failed every retry.
-SELECT queue, data, error FROM dead_letters;
+SELECT id, queue, data, error, replayed_at FROM dead_letters;
+```
+
+Once the cause of a dead letter is fixed, send it back to its queue:
+
+```bash
+docker compose exec worker node dist/main-replay-dead-letters.js --dry-run   # list them
+docker compose exec worker node dist/main-replay-dead-letters.js             # or --queue inventory-event, --id 12
 ```
 
 ### Metrics
@@ -101,8 +108,8 @@ are worth an alert: [DESIGN-details.md](docs/DESIGN-details.md#watching-it-run).
 
 ## Configuration
 
-All optional. Set them in `.env` or in `docker-compose.yml`. A bad value stops the process at
-startup with a message naming it.
+All optional. Set them in `.env`: compose passes each one to the backend. A bad value stops the
+process at startup with a message naming it.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -111,6 +118,7 @@ startup with a message naming it.
 | `RESCAN_INTERVAL_MINUTES` | `1` | How often to run a full scan (one scan here is ~40 requests, ~5 s) |
 | `INVENTORY_RPS` / `INVENTORY_CONCURRENCY` | `8` / `4` | Requests per second, and at once, to the inventory API (the simulator allows 10 per second) |
 | `INVENTORY_MAX_ATTEMPTS` / `INVENTORY_TIMEOUT_MS` | `6` / `10000` | Retries for server errors and timeouts (a 429 has its own limit) |
+| `INVENTORY_PAGE_SIZE` | `100` | Resources per page when listing (the API allows 1 to 100) |
 | `INVENTORY_REGIONS` | `us-east-1,eu-west-1,ap-southeast-2` | The regions every scan reads |
 | `SCAN_PART_STALE_SECONDS` | `60` | A scan part silent this long belongs to a dead worker: it is marked failed |
 | `SCAN_TIMEOUT_MINUTES` | `15` | Last resort: a scan still running after this is marked failed |
@@ -122,7 +130,11 @@ startup with a message naming it.
 ```bash
 cd backend && npm ci
 npm test                       # unit tests, no services needed
+npm run lint                   # ESLint; `npm run typecheck` for the compiler
 ```
+
+GitHub Actions runs all of it on every push, with Postgres and the simulator: see
+`.github/workflows/ci.yml`.
 
 The integration tests need Postgres, and two of them need the simulator. With `docker compose up`
 running:
@@ -157,6 +169,7 @@ What it found with different simulator settings: [DESIGN-details.md](docs/DESIGN
 ```
 backend/src/
   main-api.ts, main-worker.ts, main-findings-log.ts   one entry point per process
+  main-replay-dead-letters.ts                         a one-off command
   config/            settings, checked at startup
   db/                database connection and migrations
   queue/             every queue, its retries and its dead-letter queue
@@ -168,7 +181,7 @@ backend/src/
     events/            the webhook (api) and applying events (worker)
     findings/          one file per kind of problem, and the code that opens and resolves findings
     findings-log/      logs finding events
-    dead-letters/      records jobs that failed every retry
+    dead-letters/      records jobs that failed every retry, and replays them
     health/            /healthz, /readyz, /metrics
 backend/test/        unit and integration tests, and a fake inventory API
 backend/scripts/     verify-against-sim.py

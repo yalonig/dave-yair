@@ -25,6 +25,18 @@ result is ignored. Measured with `kill -9`: the next scan started 63 seconds aft
 **Two queues hold at most one waiting job:** findings checks and scan starts. A burst of changes
 becomes one findings check, and a change made during a check is picked up by the next one.
 
+**Why each change asks for its findings check twice.** The request inside the transaction survives
+a crash. But if a check is already waiting, that request is dropped; and if the waiting check
+starts before the change commits, it runs without the change and nothing is left waiting. So after
+the commit, the change asks again. One of the two always lands on a check that starts after the
+commit. A test reproduces the race with real pg-boss.
+
+**Batches.** pg-boss waits until half a second has passed between two fetches by the same poller.
+With one job per fetch, four pollers capped the worker at about 8 events a second (400 events took
+about 50 s). Event pollers now take up to 20 jobs per fetch: about 150 events a second in the
+same test. Each job in a batch succeeds or fails on its own, so one bad event doesn't send its
+batch round the retries.
+
 The webhook receiver does one small transaction per request. Under 200 requests at once it answered
 in about 0.3 s (the simulator allows 2 s).
 
@@ -107,8 +119,11 @@ Each rule below has a test. None of them look at names or tags.
   `RestrictPublicBuckets` makes S3 ignore such statements. ACL grants to AllUsers or
   AuthenticatedUsers count too, unless `IgnorePublicAcls` is on. A Deny never makes a bucket public.
   `BlockPublicPolicy` only blocks *new* public policies, so it doesn't change the verdict.
-- **Admin role.** Any attached (AWS or customer) or inline policy that allows every action on every
-  resource, unless an inline Deny of everything or a non-admin permissions boundary takes it away.
+- **Admin role.** Any attached (AWS or customer) or inline policy that, on every resource, allows
+  every action; or `iam:*` (the role can attach any policy to itself, so it can make itself admin);
+  or every action except a few, when IAM isn't among the exceptions (AWS's `PowerUserAccess`
+  excludes `iam:*`, so it isn't admin). Unless an inline Deny of everything or a non-admin
+  permissions boundary takes it away. The finding says which shape it was.
   Deny statements inside *attached* policies aren't evaluated yet. "What uses it" (instances through
   their instance profile, Lambdas through their role) is stored as evidence on the finding.
 - **Public subnet.** The route table that governs the subnet (its own, or else the VPC's main
@@ -123,18 +138,20 @@ Each rule below has a test. None of them look at names or tags.
 
 For one account growing from 2,000 to about 1,000,000 resources:
 
-1. **Findings checks** take 0.1–0.4 s here. At a million resources, each would take seconds of CPU
+1. **Applying events** is first: about 150 a second per worker. More workers scale it, since
+   events can be applied in any order. A burst beyond that waits in the queue, safely.
+2. **Findings checks** take 0.1–0.4 s here. At a million resources, each would take seconds of CPU
    and a few GB, on every event. Fix: each detector declares the types it reads, and a change
    re-checks only what can depend on it, through the links. A slow full check catches anything missed.
-2. **Full scans**: a million resources at 100 per page is about 10,000 requests, ~17 minutes at 10
+3. **Full scans**: a million resources at 100 per page is about 10,000 requests, ~17 minutes at 10
    per second. Fix: events for freshness, different scan rates per type (IAM rarely changes,
    instances often), per-part deletion, and a request budget per account.
-3. **Writes** go one row at a time, each with its own lock. Fix: one `INSERT ... ON CONFLICT ... WHERE
+4. **Writes** go one row at a time, each with its own lock. Fix: one `INSERT ... ON CONFLICT ... WHERE
    newer version` per page; update relationships by difference instead of rewriting them.
-4. **The queue in Postgres** handles thousands of jobs a minute. At much more, job churn and
+5. **The queue in Postgres** is fine for thousands of jobs a minute. At much more, job churn and
    database cleanup become the bottleneck. Fix: keep the outbox in Postgres and pass jobs on to SQS
    or Kafka, split by account so one busy account can't slow the rest.
-5. **`received_events` grows forever.** Duplicates only need to be caught within the sender's retry
+6. **`received_events` grows forever.** Duplicates only need to be caught within the sender's retry
    window (here ~30 s of retries plus up to 2 minutes of reordering), so a day of history is plenty.
 
 Many accounts rather than one big one: the model already stores `account_id`. Scans, checks and
@@ -152,7 +169,13 @@ breach of every customer's data.
 
 **My replacement** ([`infra/scanner-role.yaml`](../infra/scanner-role.yaml); the original is kept
 to compare): `SecurityAudit`, AWS's policy for tools that audit configuration, plus the exact reads
-this product makes, and an explicit Deny on data reads and reads with side effects. It trusts one
+this product makes, and an explicit Deny on data reads and reads with side effects. `SecurityAudit`
+itself (v96, December 2026) also grants reads whose answers often hold secrets, so those are
+denied too: EC2 user data (`ec2:DescribeInstanceAttribute`, `ec2:DescribeLaunchTemplateVersions`),
+container environment variables (`ecs:DescribeTaskDefinition`), CloudFormation templates
+(`cloudformation:GetTemplate`), and the settings of CodeBuild, Batch, App Runner, Elastic Beanstalk,
+Step Functions and Data Pipeline. Lambda's environment variables can't be denied this way, because
+the inventory needs `lambda:ListFunctions`, which returns them. It trusts one
 scanner role instead of the whole dave.io account (`:root`); with `:root`, anyone in dave.io's
 account allowed to assume roles could get in. The ExternalId is issued by dave.io (the template
 already says so) and must now be a UUID, so a guessable value can't slip in.
@@ -183,14 +206,20 @@ three processes. `/metrics` is read from the database when scraped. Worth an ale
 
 Not done: the retry and 429 counts are logged but not exported, and there's no tracing.
 
+**Replaying dead letters.** Once the cause is fixed:
+`docker compose exec worker node dist/main-replay-dead-letters.js` (add `--queue inventory-event`,
+`--id 12` or `--dry-run`). Each job goes back to its own queue and is marked replayed in the same
+transaction, so nothing is replayed twice.
+
 ## How it was checked
 
-- **194 tests.** Unit tests: retries on a fake clock, the version check, every detector rule,
+- **235 tests**, run on every push by GitHub Actions together with a type check and ESLint. Unit tests: retries on a fake clock, the version check, every detector rule,
   signatures. Integration tests on real Postgres and pg-boss: scans with unreadable, failing and
   not-offered parts; every deletion rule; events delivered twice in random order; writers and
   findings checks at the same time; dead letters; processes starting together; a worker dying
   mid-scan. The webhook over real HTTP (202, 200, 401, 400, and the signature over the exact bytes).
-  And two tests against the real simulator.
+  A real pg-boss race between a change and a findings check, and a burst of 400 events. Code,
+  compose and README checked to agree on every setting. And two tests against the real simulator.
 - **My own random scenarios** ([`fuzz.db.test.ts`](../backend/test/integration/fuzz.db.test.ts)),
   separate from the simulator's. A random account changes at random. Webhooks are lost, sent twice,
   reordered, and some held until after the last scan. Some deletions send no event. Parts of the
@@ -266,6 +295,25 @@ Each has a test that fails without the fix.
 17. **The request limiter could run one request too many**, when a new request arrived just as a
     slot was freed. The slot now goes straight to the request that was waiting.
 
+**From the third review:**
+
+18. **A change could miss its findings check** (the race above). The next scan repaired it within
+    a minute, but a code comment said it "can never" happen. Now asked for twice.
+19. **Events were applied at about 8 a second.** Now in batches: about 150.
+20. **Most settings in the README were ignored**, because compose didn't pass them to the backend.
+    Now it passes all of them, and a test keeps code, compose and README in agreement.
+21. **Every open finding was rewritten on every check**, because Postgres reorders JSON keys and
+    the comparison didn't. Now compared without regard to key order.
+22. **The proposed role still exposed secrets** through `SecurityAudit`'s own reads. Now denied.
+23. **Admin detection missed `iam:*` and `NotAction` shapes.**
+
+Smaller, from the same review: webhooks over 100 KB were refused (now 1 MB, and compressed bodies
+are refused, which avoids a known `body-parser` bug); dead letters couldn't be replayed (now they
+can); no linter or CI (now both). `npm audit` reports high-severity advisories in `body-parser`,
+`multer` and `zod`, fixed only by major upgrades (Nest 11 with Express 5, zod 4). `multer` handles
+file uploads, which we don't have; `zod` and `body-parser` are bounded by the 1 MB limit and the
+refusal of compressed bodies.
+
 ## How I worked, in more detail
 
 - **With an AI assistant (Claude).** It drafted code, tests and docs. I chose the approach at each
@@ -274,7 +322,7 @@ Each has a test that fails without the fix.
 - **In phases**: compose and queue, inventory client, storage and the version check, scans,
   deletions, events, findings, the findings log, then hardening and these notes. Each phase ended
   with tests and a run against the simulator.
-- **Reviewed twice, then fuzzed**: bugs 8 to 17 above.
+- **Reviewed three times, and fuzzed**: bugs 8 to 23 above.
 - **History**: the first commit is the first complete version. Later commits show each change as it
   happened. I didn't rewrite the history to look more gradual.
 - **The simulator's code.** Its own Dockerfile base64-decodes `inventory-sim/sim.dat` into its

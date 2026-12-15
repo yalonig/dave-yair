@@ -159,9 +159,10 @@ per finding.
 
 ## 8. After the first complete version
 
-The rest is in [DESIGN-details.md](DESIGN-details.md#bugs-i-found-and-fixed), bugs 8 to 17:
-- two reviews of the finished code, each with fixes;
+The rest is in [DESIGN-details.md](DESIGN-details.md#bugs-i-found-and-fixed), bugs 8 to 23:
+- three reviews of the finished code, each with fixes;
 - dropping the catalog endpoint;
 - a heartbeat so a crashed worker doesn't block scans;
 - my own random scenarios, which found one more bug;
-- a final code review.
+- a final code review;
+- a linter and CI (GitHub Actions) running every test on each push.

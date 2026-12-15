@@ -36,6 +36,12 @@ be safe to run twice:
 
 I don't rely on order either. The version check gives the same result in any order.
 
+Each change asks for a findings check twice: inside its transaction, so a crash can't lose the
+request, and again after it commits, so a check that was already waiting can't start just before
+the commit and miss it.
+
+Event jobs are taken 20 at a time, each failing on its own: about 150 events a second, not 8.
+
 If a worker dies in the middle of a scan, its heartbeat stops. About a minute later that scan is
 closed as partial, and a new one starts.
 
@@ -83,14 +89,17 @@ stricter than needed (see my feedback below), but it's the brief's rule, so I fo
 
 ## 4. What would break first on a much larger account
 
-1. **Checking for findings** loads the whole account on every change. I'd re-check only what a
+1. **Applying events.** The worker handles about 150 events a second (it was 8, until a review
+   showed the queue's polling was the limit). Past that, run more workers: the version check makes
+   it safe to apply events in any order.
+2. **Checking for findings** loads the whole account on every change. I'd re-check only what a
    change can affect, plus a slow full check now and then.
-2. **Full scans** of a million resources take ~10,000 requests, longer than the interval. I'd rely
+3. **Full scans** of a million resources take ~10,000 requests, longer than the interval. I'd rely
    on events, scan each type as often as it changes, and let each part delete on its own.
-3. **Writes** go one row at a time. I'd write a whole page at once, with the version check in SQL.
-4. **Postgres as the queue** at very high volume. I'd keep it as the outbox and pass jobs on to
+4. **Writes** go one row at a time. I'd write a whole page at once, with the version check in SQL.
+5. **Postgres as the queue** at very high volume. I'd keep it as the outbox and pass jobs on to
    SQS or Kafka.
-5. **`received_events` grows forever.** A day of history is enough to catch duplicates.
+6. **`received_events` grows forever.** A day of history is enough to catch duplicates.
 
 ## 5. Connecting to a real customer account
 
@@ -107,8 +116,10 @@ them approving it again.
 - Trust only dave.io's scanner role, not every identity in dave.io's account.
 - Require the ExternalId to be a UUID. It isn't a secret, whatever the template says; it stops
   someone else using our access to the customer's account.
-- One gap stays: Lambda's environment variables come with the list call and often hold secrets.
-  We should drop them before storing anything.
+- Deny the "configuration" reads that carry secrets. Even `SecurityAudit` grants some: EC2 user
+  data, container environment variables, CloudFormation templates, build and job settings.
+- One gap stays: Lambda's environment variables come with the list call we need, and often hold
+  secrets. We should drop them before storing anything.
 
 ## 6. Adding a new kind of problem, and a new resource type
 
@@ -136,7 +147,7 @@ them approving it again.
 4. Faster writes, and tables split by customer account.
 5. Fuller IAM checks (deny statements in attached policies, organisation policies), or use AWS's
    own IAM Access Analyzer.
-6. Better metrics, tracing, and a way to replay dead-lettered jobs.
+6. Better metrics, and tracing.
 
 ## What the brief got wrong, or could ask better
 
@@ -150,8 +161,10 @@ them approving it again.
 5. **The simulator has more than its README says**: a snapshot type, its own event type, extra
    endpoints. Saying "new types may appear" would make it a stated requirement, not a trap.
 6. **Restarting the simulator resets versions to 1**, which a real account never does.
-7. **"Admin access" isn't defined.** I took it to mean every action on every resource, from any
-   policy, unless a deny or a permissions boundary takes it away.
+7. **"Admin access" isn't defined.** I took it to mean every action on every resource, or what
+   amounts to it (`iam:*` on everything, since the role can then make itself admin; or everything
+   except a few non-IAM actions), from any policy, unless a deny or a permissions boundary takes it
+   away.
 8. **The role template** calls the ExternalId a secret, and doesn't mention that `ReadOnlyAccess`
    reads customer data.
 9. **Reviewing by logs is fragile**: `docker compose logs` loses a container's logs when it's
@@ -162,15 +175,15 @@ them approving it again.
 I built this with an AI assistant (Claude), as the brief allows. It drafted code, tests and docs.
 I made the decisions at each step, ran it in Docker, and checked the results. I can explain any part.
 
-I worked in phases, each ending with tests and a run against the simulator. Two separate reviews
-and my own random tests found bugs; each is fixed, with a test that fails without the fix. They are
-listed in the details file.
+I worked in phases, each ending with tests and a run against the simulator. Three separate
+reviews and my own random tests found bugs; each is fixed, with a test that fails without the fix.
+They are listed in the details file.
 
 I also read the simulator's code. Its own Dockerfile decodes `sim.dat` into it; I read it without
 changing anything. The backend doesn't depend on anything I found there: it uses only the documented
 API. The hidden endpoints appear only in the tests and the checking script, as an answer key.
 
-**How it's checked:** 194 tests, including random scenarios of my own that don't come from the
-simulator (300 run). A crash test, where I kill the worker mid-scan. And full runs against the
+**How it's checked:** 235 tests, run with a linter and a type check on every push (GitHub
+Actions), including random scenarios of my own that don't come from the simulator (300 run). A crash test, where I kill the worker mid-scan. And full runs against the
 simulator with five different seeds and settings. Each time, the database matched the simulator
 exactly, with every expected finding and one event per opening and resolution.
