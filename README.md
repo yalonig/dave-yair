@@ -127,6 +127,10 @@ TEST_DATABASE_URL=postgres://dave:dave@localhost:5432/dave_test INVENTORY_API_UR
 (PowerShell: `$env:TEST_DATABASE_URL="postgres://dave:dave@localhost:5432/dave_test"; $env:INVENTORY_API_URL="http://localhost:4000"; npm run test:integration`.)
 The test helper refuses any database whose name does not end in `_test`.
 
+`fuzz.db.test.ts` runs our own random scenarios (30 by default; `FUZZ_SEEDS=300` for more,
+`FUZZ_ONLY=<seed>` to replay one). A failure names its seed and prints the history of the resource
+involved.
+
 **End-to-end verifier.** `backend/scripts/verify-against-sim.py` re-reads the sim over HTTP and checks
 everything stored against it, independently of the backend's code: model vs sim, relationships vs
 attributes, findings re-derived from raw attributes, one `opened` (and at most one `resolved`) event per

@@ -57,7 +57,7 @@ off for open-ended "what can reach what" questions across accounts.
   wins, equal is a no-op, older is ignored. Events that only say "changed" are fetched.
 - **Deletions**: a deletion event deletes at its version. A **complete** scan deletes what it did not
   return, unless an event about it was applied since the scan started. A **partial** scan deletes
-  nothing. A delayed event cannot bring back what a later scan found gone.
+  nothing. A delayed event cannot bring back, or create, what a later complete scan found gone.
 - **Partial scans and findings**: a finding that rests on data we can no longer read (its own
   resource, or one its verdict depends on) is frozen: neither opened nor resolved on stale data.
 
@@ -145,7 +145,8 @@ only the documented API. The extra endpoints appear only in tests and the verifi
 answer key. The detectors follow AWS's documented rules, and were verified with a different seed and
 harsher settings than the default.
 
-**Verification**: 157 tests (unit, integration against real Postgres and pg-boss, HTTP, and against
-the real simulator), a `kill -9` crash test, and an end-to-end verifier run through the whole
-timeline at default and harsh settings. The final model matched the simulator exactly, with every
-expected finding and exactly one event per opening and resolution.
+**Verification**: 194 tests (unit, integration against real Postgres and pg-boss, HTTP, and against
+the real simulator); our own random scenarios, independent of the simulator's (300 run, with bugs
+planted to prove they catch them); a `kill -9` crash test; and an end-to-end verifier run through the
+whole timeline with five different seeds and settings. The final model matched the simulator exactly
+each time, with every expected finding and exactly one event per opening and resolution.

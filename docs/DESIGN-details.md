@@ -87,6 +87,7 @@ writers cannot race between check and write:
 | deleted by absence at v (scan started at S) | ≥ v, read now (scan page, or fetched by the worker) | revived: the inference was wrong |
 | deleted by absence at v (scan started at S) | ≥ v, carried in an event that happened after S | revived |
 | deleted by absence at v (scan started at S) | carried in an event that happened before S | stays deleted: a delayed event only shows it existed before the scan |
+| nothing (never seen) | carried in an event that happened before the latest complete scan that read its slice | not created: that scan proves it was already gone |
 | any | deletion at d | applies only if d > stored version; unseen ARN → tombstone |
 
 ## How scans and events reconcile
@@ -272,20 +273,33 @@ OpenTelemetry tracing.
 
 ## Verification
 
-- **157 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
+- **194 tests**: unit (retry policy on a fake clock, version rules, every detector trap, signature
   checks) and integration against real Postgres and pg-boss (scans with denied, failing and
   not-offered slices, every deletion rule, events in random order delivered twice, concurrent writers
   and evaluators, dead-lettering, scheduling when processes start together, a worker dying mid-part),
   the webhook over real HTTP (202, 200, 401, 400, the signature over the raw bytes), and against the
   real sim.
+- **Our own random scenarios** ([`fuzz.db.test.ts`](../backend/test/integration/fuzz.db.test.ts)),
+  independent of the sim's: a random account changing at random, its webhooks dropped, duplicated,
+  reordered and some held until after the last scan; deletions with no event; slices becoming
+  unreadable and readable again; changes made while a scan is half done. Checked after every
+  delivery and every scan: nothing marked deleted still exists, versions never go backwards or pass
+  the account's, equal versions hold identical data, a delivered deletion event has deleted. At the
+  end: the model equals the account, open findings equal the detectors run on the true account, and
+  each problem's events alternate opened/resolved. 30 scenarios in the suite, 300 run (`FUZZ_SEEDS`).
+  To check that it can fail, bugs were planted one at a time: it catches an older event overwriting
+  newer data, a deletion event ignored, deletions despite a recent event, bug 11 below and bug 16
+  below. It cannot judge detector logic (its oracle is the same detectors): unit tests do that.
 - **Crash test**: the worker killed with `kill -9` in the middle of a scan against the real sim, then
   restarted. The dead parts are reclaimed after 60 s and a recovery scan starts at 63 s.
 - **End-to-end verifier** (README), run against the real sim through its whole timeline, at default
   settings (snapshots off: skipped as not offered, scans still complete and deleting) and at hostile
   ones: seed 7, 20% server errors, 50% duplicate and 50% reordered webhooks, half the rate limit,
-  double the latency, snapshots on. Final result in both: the model identical to the sim
-  (0 missing, 0 extra, 0 version or attribute differences), 130 of 130 expected findings open and
-  nothing else, exactly one `opened` (and one `resolved` where fixed) event per finding, every webhook
+  double the latency, snapshots on. Also with seeds and settings never tuned for: seed 1; seed 2026
+  with 10% errors and 30% duplicates/reordering; seed 99 with 30% errors, 70% duplicates/reordering,
+  4 rps and 600 ms latency (every scan partial). Result in all five: the model identical to the sim
+  (0 missing, 0 extra, 0 version or attribute differences), every expected finding open and nothing
+  else (130 of 130 at seed 7), exactly one `opened` (and one `resolved` where fixed) event per finding, every webhook
   processed, no stuck scans, no dead letters.
 
 **Bugs this found, all fixed with a regression test**, because I would rather say what broke:
@@ -338,6 +352,17 @@ Found by a second, independent review (it reproduced both):
 15. **The freeze covered only the finding's own resource**: when route tables or IAM policies became
     unreadable, instance and role verdicts still used the stale copies. They are undetermined now.
 
+Found by our own random scenarios, and in a final code review:
+
+16. **A ghost from a delayed create.** A resource created and deleted (with no deletion event)
+    between two scans, whose `created` webhook arrives after a complete scan, was created from it
+    and stayed: the sibling of bug 11, for a resource never stored. 4 of 200 scenarios hit it. Now a
+    complete scan that started after the event and read its slice is evidence it was already gone.
+    Only a complete scan counts, so the brief's rule (a partial scan proves nothing) still holds.
+17. **The request limiter could exceed its concurrency by one**: a slot freed by a finished request
+    could be taken by a request arriving at that moment as well as by the woken waiter. The slot is
+    now handed to the waiter directly.
+
 ## How I worked
 
 - **AI-assisted, openly.** I built this with an AI assistant (Claude) as a pair: it drafted code,
@@ -347,7 +372,7 @@ Found by a second, independent review (it reproduced both):
 - **Phased**, each phase ending in tests and a run against the sim before the next: compose and
   queue, inventory client, store and version rules, scans, reconciliation, events, findings, the
   findings log, then hardening against hostile settings and these notes.
-- **Reviewed twice**, then fixed: items 8 to 15 above. Every fix has a test that fails without it.
+- **Reviewed twice, then fuzzed**: items 8 to 17 above. Every fix has a test that fails without it.
 - **History.** The first commit is the whole result of that work; later commits show changes as
   they happen. I did not rewrite history to look incremental.
 - **I read the simulator's source.** Its own Dockerfile base64-decodes `inventory-sim/sim.dat` into
